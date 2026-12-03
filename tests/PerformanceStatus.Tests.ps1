@@ -33,12 +33,14 @@ $snapshots = & $module {
     function Invoke-NvidiaSmi {
         $gpuCalls.Add(1)
         if ($gpuCalls.Count -eq 1) { return 'NVIDIA fixture, 8192, 1024, 20, 30.5, 7.25' }
-        return 'NVIDIA fixture, 8192, N/A, 0, N/A, 8.05'
+        if ($gpuCalls.Count -eq 2) { return 'NVIDIA fixture, 8192, N/A, 0, N/A, 8.05' }
+        return $null
     }
     return [PSCustomObject]@{
         initial = Get-PerformanceSnapshot
         cached = Get-PerformanceSnapshot
         refreshed = Get-PerformanceSnapshot -RefreshGpu
+        noGpu = Get-PerformanceSnapshot -RefreshGpu
         gpuCalls = $gpuCalls.Count
     }
 }
@@ -60,7 +62,8 @@ Assert-Equal $snapshots.cached.gpu.powerW 7.25 "Consecutive automatic samples mu
 Assert-Equal $snapshots.refreshed.gpu.powerW 8.05 "Manual refresh must query GPU telemetry immediately"
 Assert-Equal $snapshots.refreshed.gpu.memoryFreeMB $null "Incomplete GPU readings must remain null"
 Assert-Equal $snapshots.refreshed.gpu.usagePercent 0 "Real zero readings must remain zero"
-Assert-Equal $snapshots.gpuCalls 2 "GPU polling must have one initial and one forced query"
+Assert-Equal $snapshots.noGpu.gpu $null "No NVIDIA telemetry must yield a valid snapshot with a null GPU"
+Assert-Equal $snapshots.gpuCalls 3 "GPU polling must have one initial and two forced queries"
 
 $workerPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\performance-monitor.ps1'
 $start = [Diagnostics.ProcessStartInfo]::new()
@@ -72,23 +75,42 @@ $start.RedirectStandardInput = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $start.StandardOutputEncoding = [Text.Encoding]::UTF8
-$child = [Diagnostics.Process]::Start($start)
+$originalInputEncoding = [Console]::InputEncoding
 try {
-    $diagnostics = $child.StandardError.ReadToEndAsync()
-    $child.StandardInput.AutoFlush = $true
+    # Process.Start constructs an autoflushing writer that can send a BOM before the first command.
+    [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+    $child = [Diagnostics.Process]::Start($start)
+} finally {
+    [Console]::InputEncoding = $originalInputEncoding
+}
+$diagnostics = $child.StandardError.ReadToEndAsync()
+try {
+    # Exercise the same raw command bytes and pipe EOF as the production Node client.
+    $inputPipe = $child.StandardInput.BaseStream
     foreach ($command in @('sample', 'sample-now')) {
-        $child.StandardInput.WriteLine($command)
+        $commandBytes = [Text.Encoding]::ASCII.GetBytes($command + "`n")
+        $inputPipe.Write($commandBytes, 0, $commandBytes.Length)
+        $inputPipe.Flush()
         $response = $child.StandardOutput.ReadLineAsync()
-        if (!$response.Wait(10000) -or !$response.Result) { throw "No performance snapshot for $command" }
+        if (!$response.Wait(10000)) { throw "Timed out waiting for $command" }
+        if (!$response.Result) { throw "No performance snapshot for $command" }
         $live = $response.Result | ConvertFrom-Json
         if ($live.memory.totalMB -le 0 -or $live.commit.limitMB -le 0 -or !$live.timestamp) {
             throw "Invalid Windows performance snapshot for $command"
         }
     }
-    $child.StandardInput.Close()
+    $inputPipe.Close()
     if (!$child.WaitForExit(5000) -or $child.ExitCode -ne 0) { throw 'Performance worker did not stop on EOF' }
     Assert-Equal $child.StandardOutput.ReadToEnd() '' "Worker stdout must only contain the requested snapshots"
     Assert-Equal $diagnostics.Result.Trim() '' "Successful performance sampling must not emit diagnostics"
+} catch {
+    $detail = ''
+    if ($diagnostics.Wait(500)) {
+        $stderr = $diagnostics.Result.Trim()
+        if ($stderr) { $detail = ' stderr: ' + $stderr.Substring(0, [math]::Min($stderr.Length, 2048)) }
+    }
+    $state = if ($child.HasExited) { "exit $($child.ExitCode)" } else { 'still running' }
+    throw "Performance worker ($state). $($_.Exception.Message)$detail"
 } finally {
     if (!$child.HasExited) { $child.Kill() }
     $child.Dispose()
