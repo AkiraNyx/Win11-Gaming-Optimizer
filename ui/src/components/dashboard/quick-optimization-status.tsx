@@ -1,6 +1,6 @@
-import { AlertTriangle, Zap } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, Loader2, Zap } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 import type { QuickOptimizationState } from "@/types/performance";
 
 function statusMessage(state: QuickOptimizationState): string | null {
@@ -27,31 +27,29 @@ export function QuickOptimizationStatus({ state, onShowLog }: { state: QuickOpti
   const message = statusMessage(state);
   const result = typeof state === "object" ? state : null;
   const showLog = state === "request-error" || result?.outcome === "failed";
-  const warning = showLog || result?.outcome === "sample-unavailable";
-  const Icon = warning ? AlertTriangle : Zap;
+  const warning = state === "operation-busy" || result?.outcome === "sample-unavailable";
+  const applied = result?.outcome === "applied";
+  const variant = showLog ? "destructive" : warning ? "warning" : applied ? "success" : "default";
+  const Icon = showLog || warning ? AlertTriangle : applied ? CheckCircle2 : Zap;
   const hasDetails = result && (result.coverage || result.adjustments.length > 0 || Number.isFinite(result.cpuPercent) || Number.isFinite(result.availableMB));
 
   return (
-    <div className={cn(message && "shrink-0 border-b border-border bg-muted/50 px-4 py-2 text-xs lg:px-6")}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div role="status" aria-atomic="true">
-          {message && (
-            <p className={cn("flex items-start gap-2", warning && "text-destructive")}>
-              <Icon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-              <span>{message}</span>
-            </p>
-          )}
-        </div>
-        {showLog && (
+    <Alert
+      className={message ? "optimizer-app-notice" : "sr-only"}
+      role="presentation"
+      variant={variant}
+      icon={message ? (state === "pending" ? <Loader2 className="animate-spin" /> : <Icon />) : null}
+      actions={showLog && (
           <Button variant="outline" size="sm" onClick={onShowLog} aria-haspopup="dialog">
             查看运行日志
           </Button>
-        )}
-      </div>
+      )}
+    >
+      <div role="status" aria-atomic="true">{message}</div>
       {hasDetails && (
-        <details className="mt-1 ml-5">
-          <summary className="w-fit cursor-pointer text-muted-foreground">查看调度详情</summary>
-          <div className="mt-2 max-h-32 space-y-2 overflow-auto">
+        <details className="optimizer-notice-disclosure">
+          <summary><ChevronDown className="optimizer-disclosure-chevron size-3.5" aria-hidden="true" />查看调度详情</summary>
+          <div className="optimizer-notice-details space-y-2">
             <dl className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
               {result.coverage && (
                 <>
@@ -86,6 +84,6 @@ export function QuickOptimizationStatus({ state, onShowLog }: { state: QuickOpti
           </div>
         </details>
       )}
-    </div>
+    </Alert>
   );
 }

@@ -4,6 +4,7 @@ import { Card } from "@arinox/react";
 import { Activity, AlertTriangle, Cpu, Gauge, HardDrive, MemoryStick, RefreshCw, ServerCog, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useState } from "react";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { usePerformanceMonitor } from "@/hooks/use-performance-monitor";
 
@@ -74,7 +75,7 @@ function MetricCard({ icon: Icon, label, value, detail, warning }: {
 export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason, onQuickOptimize, quickOptimizeBusy, onResourceAction }: PerformanceDashboardProps) {
   const { snapshot, loading, refreshing, error, refresh } = usePerformanceMonitor();
   const [activeAction, setActiveAction] = useState<ResourceAction["id"] | null>(null);
-  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<{ text: string; failed: boolean } | null>(null);
 
   const runResourceAction = async (action: ResourceAction) => {
     if (activeAction || mutationsDisabled || quickOptimizeBusy) return;
@@ -82,13 +83,13 @@ export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason
     setActionMessage(null);
     try {
       if (await onResourceAction(action.id)) {
-        setActionMessage(action.success);
+        setActionMessage({ text: action.success, failed: false });
         await refresh();
       } else {
-        setActionMessage("资源调整未完成，请查看运行日志。");
+        setActionMessage({ text: "资源调整未完成，请查看运行日志。", failed: true });
       }
     } catch {
-      setActionMessage("资源调整失败，请查看运行日志。");
+      setActionMessage({ text: "资源调整失败，请查看运行日志。", failed: true });
     } finally {
       setActiveAction(null);
     }
@@ -127,10 +128,9 @@ export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason
       </div>
 
       {error && (
-        <div className="optimizer-dashboard-alert" role="status">
-          <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
+        <Alert variant="warning" role="status">
           {error}。{snapshot ? "当前显示上次采样。" : "稍后会自动重试。"}
-        </div>
+        </Alert>
       )}
 
       <div className="optimizer-dashboard-grid">
@@ -180,7 +180,9 @@ export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason
               ))}
             </ul>
             {mutationsDisabled && <p className="optimizer-dashboard-detail">{mutationDisabledReason}</p>}
-            <div className="optimizer-resource-status" role="status">{actionMessage}</div>
+            <div className="optimizer-resource-status" role="status">
+              {actionMessage && <Alert variant={actionMessage.failed ? "destructive" : "success"} role="presentation">{actionMessage.text}</Alert>}
+            </div>
           </Card>
         </div>
 

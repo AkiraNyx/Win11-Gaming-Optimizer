@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Loader2, Terminal } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -111,10 +112,9 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
             {status?.operation ? <Badge variant={status.phase === "error" ? "destructive" : "outline"}>{stateLabel}</Badge> : null}
           </div>
           {error ? (
-            <div className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3 text-sm text-destructive" role="alert">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span>{error}</span>
-            </div>
+            <Alert variant="destructive" icon={<AlertTriangle />}>
+              {error}
+            </Alert>
           ) : null}
           <div
             ref={logRef}

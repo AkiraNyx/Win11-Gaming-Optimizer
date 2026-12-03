@@ -1,7 +1,8 @@
 ﻿'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Loader2, Play, RefreshCw, X } from "lucide-react";
+import { Loader2, Play, RefreshCw, X } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { AnimatedCollapse, AnimatedSwitch } from "@/components/ui/animated-region";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
@@ -339,31 +340,30 @@ export default function Home() {
         <QuickOptimizationStatus state={quickOptimization} onShowLog={openRuntimeLog} />
         <AnimatedCollapse open={interactionBusy}>
         {interactionBusy ? (
-          <div className="flex items-center gap-2 border-b border-primary/20 bg-primary/5 px-4 py-2 text-xs text-foreground lg:px-6" role="status" aria-live="polite">
-            <Loader2 className="size-3.5 animate-spin" />正在读取系统状态，请稍候…
-          </div>
+          <Alert className="optimizer-app-notice" role="status" aria-live="polite" icon={<Loader2 className="animate-spin" />}>
+            正在读取系统状态，请稍候…
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!configError}>
         {configError ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive lg:px-6" role={configurationLocked ? "alert" : "status"}>
-            <span>{configError}</span>
-            {configurationLocked ? (
-              <span className="flex items-center gap-2">
+          <Alert className="optimizer-app-notice" variant="destructive" role={configurationLocked ? "alert" : "status"}
+            actions={configurationLocked ? (
+              <>
                 <Button variant="outline" size="sm" onClick={openImport} disabled={interactionBusy}>导入有效配置</Button>
                 <Button variant="destructive" size="sm" disabled={interactionBusy} onClick={() => {
                   discardTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
                   setDiscardConfigOpen(true);
                 }}>放弃原配置</Button>
-              </span>
-            ) : null}
-          </div>
+              </>
+            ) : null}>
+            {configError}
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!categorySyncError}>
         {categorySyncError ? (
-          <div className="flex items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive lg:px-6" role="alert">
-            <span>{categorySyncError.message}</span>
+          <Alert className="optimizer-app-notice" variant="destructive" actions={
             <Button
               type="button"
               variant="ghost"
@@ -373,21 +373,22 @@ export default function Home() {
             >
               <X className="size-3.5" />
             </Button>
-          </div>
+          }>
+            {categorySyncError.message}
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!statusError}>
         {statusError ? (
-          <div className="border-b border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive lg:px-6" role="alert">
+          <Alert className="optimizer-app-notice" variant="destructive">
             系统状态读取失败，请选择“当前”重试。
-          </div>
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!(runtimeError || (runtimeCapabilities && !runtimeCapabilities.mutationsEnabled))}>
         {(runtimeError || (runtimeCapabilities && !runtimeCapabilities.mutationsEnabled)) ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300 lg:px-6" role={runtimeError ? "alert" : "status"}>
-            <span>{mutationDisabledMessage}</span>
-            {runtimeError ? (
+          <Alert className="optimizer-app-notice" variant="warning" role={runtimeError ? "alert" : "status"}
+            actions={runtimeError ? (
               <Button
                 type="button"
                 variant="outline"
@@ -398,16 +399,16 @@ export default function Home() {
                 <RefreshCw className={runtimeLoading ? "size-3.5 animate-spin" : "size-3.5"} />
                 {runtimeLoading ? "正在重试" : "重新检查"}
               </Button>
-            ) : null}
-          </div>
+            ) : null}>
+            {mutationDisabledMessage}
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={(!statusLoading || !!statusError) && changes.unavailable > 0}>
         {(!statusLoading || !!statusError) && changes.unavailable > 0 ? (
-          <div className="flex items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300 lg:px-6" role="status">
-            <AlertTriangle className="size-3.5 shrink-0" />
-            <span>部分项目状态未知，已保留原目标并暂停执行（{changes.unavailable} 项）。重新读取成功前，此提示会持续显示。</span>
-          </div>
+          <Alert className="optimizer-app-notice" variant="warning" role="status">
+            部分项目状态未知，已保留原目标并暂停执行（{changes.unavailable} 项）。重新读取成功前，此提示会持续显示。
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <div className="optimizer-workspace">

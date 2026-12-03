@@ -1,12 +1,12 @@
 "use client";
 
 import { useState } from "react";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { Undo2, Loader2, AlertTriangle, CheckCircle2, Info, XCircle } from "lucide-react";
+import { Undo2, Loader2, XCircle } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { getMutationErrorMessage } from "@/lib/api-errors";
-import { cn } from "@/lib/utils";
 import { useWindowCloseBlock } from "@/hooks/use-window-close-block";
 import type { RestoreAvailabilityState } from "@/types/runtime";
 
@@ -82,36 +82,29 @@ export function UninstallDialog({ open, onOpenChange, availability, disabledReas
           <DialogDescription>按时间倒序恢复所有尚未撤销的优化记录，不会删除本工具。</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
-          <div className="flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300">
-            <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+          <Alert variant="warning" role="presentation">
             系统设置将恢复为各次优化执行前记录的值，而不是 Windows 11 出厂默认值。
-          </div>
+          </Alert>
           <Button variant="destructive" className="w-full justify-start gap-2" onClick={handleUninstall} disabled={loading || availability !== "available"} aria-describedby={disabledReason ? "uninstall-disabled-reason" : undefined}>
             {loading ? <Loader2 className="size-4 animate-spin" /> : <Undo2 className="size-4" />}{loading ? "正在撤销" : "撤销全部优化"}
           </Button>
           {disabledReason && !message ? (
-            <div id="uninstall-disabled-reason" className="flex items-start gap-2 rounded-md border bg-muted/50 p-3 text-sm text-muted-foreground" role="status">
-              {availability === "loading" ? <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin" /> : <Info className="mt-0.5 size-4 shrink-0" />}
-              <span>{disabledReason}</span>
-            </div>
+            <Alert
+              id="uninstall-disabled-reason"
+              role="status"
+              icon={availability === "loading" ? <Loader2 className="animate-spin" /> : undefined}
+            >
+              {disabledReason}
+            </Alert>
           ) : null}
           {message ? (
-            <div
-              className={cn(
-                "flex items-start gap-2 rounded-md border p-3 text-sm",
-                message.kind === "pending" && "border-border bg-muted/50 text-muted-foreground",
-                message.kind === "success" && "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-                message.kind === "warning" && "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-                message.kind === "error" && "border-destructive/20 bg-destructive/10 text-destructive",
-              )}
+            <Alert
+              variant={message.kind === "pending" ? "default" : message.kind === "error" ? "destructive" : message.kind}
               role={message.kind === "error" ? "alert" : "status"}
+              icon={message.kind === "pending" ? <Loader2 className="animate-spin" /> : message.kind === "error" ? <XCircle /> : undefined}
             >
-              {message.kind === "pending" ? <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin" /> : null}
-              {message.kind === "success" ? <CheckCircle2 className="mt-0.5 size-4 shrink-0" /> : null}
-              {message.kind === "warning" ? <AlertTriangle className="mt-0.5 size-4 shrink-0" /> : null}
-              {message.kind === "error" ? <XCircle className="mt-0.5 size-4 shrink-0" /> : null}
-              <span>{message.text}</span>
-            </div>
+              {message.text}
+            </Alert>
           ) : null}
         </div>
         <DialogFooter><Button variant="outline" onClick={() => handleOpenChange(false)} disabled={loading}>关闭</Button></DialogFooter>

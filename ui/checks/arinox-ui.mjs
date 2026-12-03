@@ -136,6 +136,108 @@ async function runDashboardChecks(page, performanceTraffic) {
   await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
 }
 
+async function runNoticeChecks(page) {
+  const quickPath = '**/api/quick-optimize';
+  const statusPath = '**/api/status';
+  const tests = [
+    { outcome: 'no-pressure', tone: 'info', message: '无需调整', token: '--ax-color-accent-text' },
+    { outcome: 'applied', tone: 'success', message: '已临时调整 1 个后台进程', token: '--ax-color-success' },
+    { outcome: 'sample-unavailable', tone: 'warning', message: '负载或应用活动数据', token: '--ax-color-warning' },
+    { outcome: 'failed', tone: 'danger', message: '一键优化未完成', token: '--ax-color-danger' },
+  ];
+  let test;
+  const quickFixture = route => {
+    assert.equal(route.request().method(), 'POST');
+    const applied = test.outcome === 'applied';
+    return route.fulfill({ json: {
+      outcome: test.outcome,
+      cpuPercent: applied ? 88 : null,
+      availableMB: applied ? 1900 : null,
+      memoryPressure: applied,
+      cpuPressure: applied,
+      adjustments: applied ? [{ name: 'TestBackgroundApp', pid: 701, cpu: true, memory: true }] : [],
+      durationSeconds: applied ? 45 : 0,
+    } });
+  };
+  const logFixture = route => route.fulfill({ json: {
+    operation: 'quick-optimize', running: false, phase: 'error', log: ['[ERR] Mock quick optimization failure'],
+  } });
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 1920, height: 900 });
+  await page.route(quickPath, quickFixture);
+  await page.route(statusPath, logFixture);
+  try {
+    const quick = page.locator('.optimizer-header').getByRole('button', { name: '一键优化', exact: true });
+    const notice = page.locator('.optimizer-app-notice[data-slot="alert"]');
+    const colors = [];
+    for (const theme of ['day', 'night']) {
+      const resultColors = [];
+      await page.waitForFunction(value => document.querySelector('.optimizer-theme')?.dataset.theme === value, theme);
+      await page.waitForFunction(() => document.querySelector('.optimizer-theme')?.dataset.themeMotion !== 'running');
+      for (test of tests) {
+        await quick.click();
+        const result = notice.and(page.locator(`[data-tone="${test.tone}"]`)).filter({ hasText: test.message });
+        await result.waitFor();
+        const visual = await result.evaluate((node, token) => {
+          const icon = node.querySelector('[data-slot="alert-icon"]');
+          const probe = document.createElement('span');
+          probe.style.color = `var(${token})`;
+          node.appendChild(probe);
+          const expected = getComputedStyle(probe).color;
+          probe.remove();
+          const bounds = node.getBoundingClientRect();
+          const actionbar = document.querySelector('.optimizer-actionbar').getBoundingClientRect();
+          return {
+            expected,
+            foreground: getComputedStyle(icon).color,
+            tone: getComputedStyle(node).getPropertyValue('--notice-tone').trim(),
+            token: getComputedStyle(node).getPropertyValue(token).trim(),
+            left: Math.abs(bounds.left - actionbar.left),
+            right: Math.abs(bounds.right - actionbar.right),
+          };
+        }, test.token);
+        assert.equal(visual.tone, visual.token);
+        assert.equal(visual.foreground, visual.expected);
+        assert.ok(visual.left <= 2 && visual.right <= 2, 'Global notice must align with the wide actionbar');
+        resultColors.push(visual.foreground);
+
+        if (test.outcome === 'applied' && theme === 'day') {
+          const details = result.locator('details');
+          const summary = details.locator('summary');
+          assert.equal(await details.getAttribute('open'), null);
+          await summary.press('Enter');
+          await details.getByText('TestBackgroundApp（PID 701）', { exact: true }).waitFor();
+          await details.getByText('CPU 节能调度、降低线程内存优先级', { exact: false }).waitFor();
+          await page.screenshot({ path: path.join(artifacts, 'notice-applied-day.png'), fullPage: true });
+          await summary.press('Space');
+          assert.equal(await details.getAttribute('open'), null);
+        }
+      }
+      colors.push(resultColors);
+      if (theme === 'day') await page.getByRole('button', { name: '切换夜间主题' }).click();
+    }
+    assert.equal(colors[0].every((color, index) => color !== colors[1][index]), true);
+    await page.screenshot({ path: path.join(artifacts, 'notice-failed-night.png'), fullPage: true });
+    const logTrigger = notice.getByRole('button', { name: '查看运行日志', exact: true });
+    await logTrigger.press('Enter');
+    const logDialog = page.getByRole('dialog', { name: '运行日志' });
+    await logDialog.getByText('一键优化', { exact: true }).waitFor();
+    await logDialog.getByText('[ERR] Mock quick optimization failure', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await logDialog.waitFor({ state: 'detached' });
+    assert.equal(await logTrigger.evaluate(node => node === document.activeElement), true);
+    await page.getByRole('button', { name: '切换日间主题' }).click();
+  } finally {
+    await page.unroute(quickPath, quickFixture);
+    await page.unroute(statusPath, logFixture);
+    await page.setViewportSize(viewport);
+  }
+  // Drop this fixture's last alert before the other workflows inspect global feedback.
+  await page.reload();
+  await page.getByRole('navigation', { name: '系统优化' }).getByRole('button', { name: 'Windows 更新', exact: true }).click();
+  await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
+}
+
 async function observeExit(page) {
   await page.waitForFunction(() => document.querySelector('dialog')?.dataset.motionState === 'open');
   await page.evaluate(() => {
@@ -217,6 +319,8 @@ async function assertExit(page, label) {
     await page.evaluate(() => document.fonts.ready);
     await runDashboardChecks(page, performanceTraffic);
     console.log('Dashboard passed: independent keyboard navigation, 1600–1920 px layout, day/night, 390 px scroll, manual refresh pauses automatic polling');
+    await runNoticeChecks(page);
+    console.log('Notices passed: quick optimization tones, Arinox colors, wide alignment, disclosure, and log focus return');
     if (!process.env.ARINOX_NEW_ONLY) {
     const metrics = () => page.evaluate(() => ({ overflow: document.documentElement.scrollWidth > innerWidth, background: getComputedStyle(document.querySelector('.optimizer-theme')).backgroundColor, radius: getComputedStyle(document.querySelector('.ax-button')).borderRadius, font: getComputedStyle(document.querySelector('h1')).fontFamily }));
     const day = await metrics();
@@ -453,7 +557,30 @@ async function assertExit(page, label) {
     assert.equal(accessibleLog, true);
     assert.equal(await page.evaluate(() => localStorage.getItem('win11-optimizer-config')), '{isolated-broken-record');
     await page.screenshot({ path: path.join(artifacts, 'combined-errors-fixed.png'), fullPage: true });
-    extra.push('all categories and log reachable with combined errors at minimum window');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const noticeStack = page.locator('.optimizer-app-notice[data-slot="alert"]');
+    const categoriesForSmallWindow = page.getByRole('navigation', { name: '系统优化' });
+    assert.ok(await noticeStack.count() >= 3);
+    assert.ok(await noticeStack.and(page.locator('[data-tone="danger"]')).count() >= 2);
+    assert.ok(await noticeStack.and(page.locator('[data-tone="warning"]')).count() >= 1);
+    assert.ok(await noticeStack.evaluateAll(nodes => nodes.every(node => {
+      const bounds = node.getBoundingClientRect();
+      return bounds.left >= 0 && bounds.right <= innerWidth
+        && node.scrollWidth <= node.clientWidth + 1 && node.scrollHeight <= node.clientHeight + 1;
+    })), 'Notices must wrap without clipping in the narrow window');
+    assert.equal((await metrics()).overflow, false);
+    await page.locator('.optimizer-switch-scene.is-leaving').waitFor({ state: 'detached' });
+    await page.screenshot({ path: path.join(artifacts, 'notices-narrow-combined.png'), fullPage: true });
+    const lastCategory = categoriesForSmallWindow.getByRole('button', { name: '安全优化', exact: true });
+    await lastCategory.press('Enter');
+    await page.getByRole('heading', { name: '安全优化', exact: true }).waitFor();
+    const narrowLog = page.locator('.optimizer-sidebar').getByRole('button', { name: /^运行日志/ });
+    await narrowLog.press('Enter');
+    await page.getByRole('dialog', { name: '运行日志' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', { name: '运行日志' }).waitFor({ state: 'detached' });
+    assert.equal(await narrowLog.evaluate(node => node === document.activeElement), true);
+    extra.push('all categories and log reachable with readable Arinox notices at 1024 and 390 px');
     assert.deepEqual(errors, []); assert.deepEqual(failedAssets, []);
     console.log(JSON.stringify({ additionalPassed: extra, ordinaryExit, riskExit }, null, 2));
     console.log(JSON.stringify({ passed: ['day/night tokens', '11px controls', 'offline fonts', 'preset confirmation', 'risk switch cancel/confirm', 'keyboard focus return', 'native select', 'JSON export/import', 'restore/undo/log dialogs', 'busy Escape/backdrop gates', '390px layout', 'all 14 categories', 'reduced motion', 'read-only gate', 'corrupt storage preserved', 'Current repeat refresh', 'Current failed-read retry', '1024x720 error-banner log access', 'no console or asset errors'], day, night, interceptedWrites: writes }, null, 2));
