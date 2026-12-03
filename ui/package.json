@@ -71,6 +71,7 @@
       "electron/**/*",
       "out/**/*",
       "config-validator.js",
+      "performance-monitor.js",
       "server.js",
       "package.json"
     ],

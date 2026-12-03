@@ -25,6 +25,9 @@
 - **目标与依赖**：提供保守、平衡、极致和自定义目标，检查硬件条件与配置依赖。
 - **备份与验证**：先保存备份和变更记录，再应用设置并检查结果。
 - **恢复与重试**：保留恢复进度，支持单次恢复和逆序撤销全部未恢复记录。
+- **实时总览**：后台约每秒采样 CPU、可用内存、提交量、分页池及高占用进程，GPU 按独立节奏更新。手动刷新会暂停自动采样，采集一次新数据后恢复。
+- **资源调度**：在实时总览中按需停止 WSL/Docker 或 Mem Reduct，释放开发环境资源并避免后台定时清理干扰趋势；动作经过管理员运行时与操作互斥检查。
+- **一键优化**：重新采样 CPU 和可用内存，检查全系统进程，按压力临时调度符合条件的后台进程。
 
 <p align="center">
   <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/electron/electron-original.svg" alt="Electron" width="28" height="28"> Electron ·
@@ -167,6 +170,10 @@ flowchart TD
 
 项目未提供可复现的 FPS、帧时间或输入延迟基准；实际效果取决于硬件、驱动、系统版本和游戏，请在自己的环境中验证。
 
+首次打开实时总览后，本地服务用常驻采样进程更新 Windows 性能计数器，并定期获取 GPU 数据。「刷新」等待一份新快照，完成后恢复自动采样。采样失败时界面保留上次成功的数据和时间。实时总览也提供按需停止 WSL 和 Mem Reduct 的操作入口。
+
+「一键优化」扫描全系统进程。CPU 压力符合条件时，可为高负载后台进程启用 EcoQoS。可用内存持续偏低时，可降低少量后台线程的内存优先级，由 Windows 按需回收。调度限于当前用户及交互会话中身份可验证的后台进程。系统与安全组件、服务、其他用户会话、可见窗口和音频应用及相关进程会受保护。详情列出扫描、保护和符合条件的进程数量。调度最多持续 45 秒，可在压力缓解、应用重新使用或优化器退出时提前恢复。优化预设通过「执行优化」应用。
+
 ## 开发与构建
 
 以下代码块均从**仓库根目录**在 PowerShell 中运行。开发环境使用 Node.js 22、npm 和 Windows PowerShell 5.1。
@@ -194,6 +201,8 @@ Node 测试覆盖配置依赖、预设、服务端和 Electron 启动。PowerShe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\BackupRegistry.Tests.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\GpuOptimization.Tests.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\PowerNetworkRegression.Tests.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\PerformanceStatus.Tests.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\QuickOptimization.Tests.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\RestoreRetry.Tests.ps1
 ```
 
