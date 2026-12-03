@@ -472,12 +472,18 @@ test("manual performance refresh waits for the automatic sample and resumes afte
   await new Promise((resolve) => setTimeout(resolve, 45));
   assert.deepEqual(commands, ["sample\n", "sample-now\n"]);
 
-  const resume = once(receivedCommand, "command");
   const fresh = report("2026-12-01T07:00:01.000Z");
   deliver(fresh);
   assert.deepEqual(await manual, fresh);
   assert.deepEqual(await monitor.read(), fresh);
-  await resume;
+  // The production interval is unref'ed. Keep the fake worker's test alive until its next tick.
+  const resume = new AbortController();
+  const deadline = setTimeout(() => resume.abort(), 2_000);
+  try {
+    await once(receivedCommand, "command", { signal: resume.signal });
+  } finally {
+    clearTimeout(deadline);
+  }
   assert.deepEqual(commands, ["sample\n", "sample-now\n", "sample\n"]);
 });
 
