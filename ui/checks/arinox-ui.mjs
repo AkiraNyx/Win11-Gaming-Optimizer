@@ -21,6 +21,24 @@ const status = Object.fromEntries(Object.entries(preset.categories).map(([catego
     currentValue: config.target ?? false, available: true, applicable: true, stateConsistent: true, description: '浏览器测试状态',
   }])),
 ]));
+const performanceSample = {
+  timestamp: '2026-12-03T10:15:30.000Z',
+  cpu: { usagePercent: 36, logicalProcessors: 18 },
+  memory: { availableMB: 3600, totalMB: 15900, usedMB: 12300, usagePercent: 77.4 },
+  commit: { usedMB: 19200, limitMB: 41200, usagePercent: 46.6 },
+  paging: { pagefileUsagePercent: 0.6, pagesPerSecond: 305, nonpagedPoolMB: 1126 },
+  gpu: { name: 'NVIDIA GeForce RTX 5060 Laptop GPU', memoryUsedMB: 1500, memoryTotalMB: 8151, usagePercent: 7, temperatureC: 49, powerW: 14.8 },
+  topProcesses: [
+    { id: 701, name: 'Editor', workingSetMB: 1434, privateMB: 1126 },
+    { id: 702, name: 'BACKGROUND-RENDER-HELPER-WITH-A-VERY-LONG-NAME', workingSetMB: 927, privateMB: 743 },
+    { id: 703, name: 'TestBrowser', workingSetMB: 836, privateMB: 588 },
+    { id: 704, name: 'SearchHost', workingSetMB: 724, privateMB: 504 },
+    { id: 705, name: 'dwm', workingSetMB: 603, privateMB: 428 },
+    { id: 706, name: 'TestWorkspace', workingSetMB: 524, privateMB: 399 },
+    { id: 707, name: 'explorer', workingSetMB: 348, privateMB: 293 },
+    { id: 708, name: 'System', workingSetMB: 240, privateMB: null },
+  ],
+};
 const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.json': 'application/json', '.ico': 'image/x-icon' };
 const server = http.createServer((req, res) => {
   const file = path.resolve(out, '.' + decodeURIComponent(new URL(req.url, 'http://localhost').pathname));
@@ -30,6 +48,93 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': mime[path.extname(target)] || 'application/octet-stream' });
   fs.createReadStream(target).pipe(res);
 });
+
+async function runDashboardChecks(page, performanceTraffic) {
+  const originalViewport = page.viewportSize();
+  const dashboard = page.getByRole('region', { name: '系统资源总览', exact: true });
+  const workspace = page.getByRole('navigation', { name: '工作台', exact: true });
+  const overview = workspace.getByRole('button', { name: '实时总览', exact: true });
+  const optimization = page.getByRole('navigation', { name: '系统优化', exact: true });
+  const firstCategory = optimization.getByRole('button', { name: 'Windows 更新', exact: true });
+  const refresh = dashboard.getByRole('button', { name: '刷新', exact: true });
+  await dashboard.getByRole('table', { name: '高占用进程', exact: true }).waitFor();
+  assert.equal(await overview.getAttribute('aria-current'), 'page');
+  assert.equal(await optimization.getByRole('button').count(), 14);
+  await overview.focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await firstCategory.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Enter');
+  await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
+  assert.equal(await firstCategory.getAttribute('aria-current'), 'page');
+  await overview.focus();
+  await page.keyboard.press('Enter');
+  await dashboard.waitFor();
+
+  const geometry = () => dashboard.evaluate(node => {
+    const workspace = document.querySelector('.optimizer-workspace').getBoundingClientRect();
+    const actions = document.querySelector('.optimizer-actionbar').getBoundingClientRect();
+    const grid = node.querySelector('.optimizer-dashboard-grid');
+    const columns = node.querySelector('.optimizer-dashboard-columns');
+    const largestNumericColumn = Math.max(...Array.from(node.querySelectorAll('th:not(:first-child)'), cell => cell.getBoundingClientRect().width));
+    return {
+      overflow: document.documentElement.scrollWidth > innerWidth,
+      workspaceWidth: workspace.width,
+      workspaceInset: workspace.left,
+      actionInset: actions.left,
+      metrics: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+      columns: getComputedStyle(columns).gridTemplateColumns.split(' ').length,
+      largestNumericColumn,
+    };
+  });
+  for (const width of [1600, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    const wide = await geometry();
+    assert.equal(wide.overflow, false);
+    assert.equal(wide.metrics, 4);
+    assert.equal(wide.columns, 2);
+    assert.ok(wide.largestNumericColumn <= 113);
+    assert.ok(wide.workspaceWidth <= 1344 && wide.workspaceInset > 100);
+    assert.ok(Math.abs(wide.actionInset - wide.workspaceInset - 24) < 2);
+  }
+  await page.screenshot({ path: path.join(artifacts, 'dashboard-wide-day.png'), fullPage: true });
+  await page.getByRole('button', { name: '切换夜间主题' }).click();
+  await page.waitForFunction(() => document.querySelector('.optimizer-theme').dataset.theme === 'night');
+  await page.waitForFunction(() => document.querySelector('.optimizer-theme').dataset.themeMotion !== 'running');
+  assert.equal((await geometry()).columns, 2);
+  await page.screenshot({ path: path.join(artifacts, 'dashboard-wide-night.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const narrow = await geometry();
+  assert.equal(narrow.overflow, false);
+  assert.equal(narrow.metrics, 2);
+  assert.equal(narrow.columns, 1);
+  assert.ok(narrow.largestNumericColumn <= 81);
+  assert.equal(await optimization.evaluate(node => node.scrollWidth > node.clientWidth), true);
+  await optimization.getByRole('button').last().focus();
+  assert.ok(await optimization.evaluate(node => node.scrollLeft > 0));
+  await overview.focus();
+  await optimization.evaluate(node => { node.scrollLeft = 0; });
+  await page.screenshot({ path: path.join(artifacts, 'dashboard-narrow-night.png'), fullPage: true });
+
+  const manualRequest = page.waitForRequest(request => new URL(request.url()).pathname === '/api/performance/refresh');
+  await refresh.focus();
+  await page.keyboard.press('Space');
+  assert.equal((await manualRequest).method(), 'POST');
+  assert.equal(await refresh.getAttribute('aria-busy'), 'true');
+  await page.waitForTimeout(1200);
+  assert.equal(performanceTraffic.automaticDuringManual, 0);
+  assert.equal(performanceTraffic.manualRequests, 1);
+  const afterManual = page.waitForResponse(response => new URL(response.url()).pathname === '/api/performance');
+  performanceTraffic.releaseManual();
+  await dashboard.locator('time[datetime="2026-12-03T10:15:40.000Z"]').waitFor();
+  await afterManual;
+  assert.equal(await refresh.getAttribute('aria-busy'), 'false');
+  assert.equal(await refresh.evaluate(node => node === document.activeElement), true);
+
+  await page.setViewportSize(originalViewport);
+  await page.getByRole('button', { name: '切换日间主题' }).click();
+  await firstCategory.click();
+  await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
+}
 
 async function observeExit(page) {
   await page.waitForFunction(() => document.querySelector('dialog')?.dataset.motionState === 'open');
@@ -69,13 +174,15 @@ async function assertExit(page, label) {
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
     const errors = [], failedAssets = [], writes = [];
+    const performanceTraffic = { manualRequests: 0, automaticDuringManual: 0, releaseManual: null };
+    let currentPerformance = performanceSample;
     let operationId, running = false, mutationsEnabled = true, failStatus = false, statusRequests = 0;
     page.on('pageerror', error => errors.push(error.message));
     page.on('response', response => { if (response.status() >= 400 && !response.url().includes('/api/')) failedAssets.push(response.url()); });
     const fixtureAPI = async route => {
       const req = route.request(), url = new URL(req.url());
       let data;
-      if (req.method() !== 'GET') writes.push(url.pathname);
+      if (req.method() !== 'GET' && url.pathname !== '/api/performance/refresh') writes.push(url.pathname);
       switch (url.pathname) {
         case '/api/hardware': data = { hasSSD: true, hasHDD: false, ramGB: 32, cpuCores: 16, cpuName: 'Test processor · 16 cores', gpuName: 'Test graphics adapter', gpuBrand: 'Unknown' }; break;
         case '/api/runtime': data = { state: 'ready', administrator: true, secureRuntime: true, supportedWindows11: true, mutationsEnabled, packageVersion, windows: { caption: 'Windows 11 Pro', version: '10.0', buildNumber: '26100' } }; break;
@@ -84,6 +191,17 @@ async function assertExit(page, label) {
           if (failStatus) { await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Simulated status failure' }) }); return; }
           data = status; break;
         case '/api/restore/availability': data = { available: true }; break;
+        case '/api/performance':
+          if (performanceTraffic.releaseManual) performanceTraffic.automaticDuringManual++;
+          data = currentPerformance;
+          break;
+        case '/api/performance/refresh':
+          performanceTraffic.manualRequests++;
+          await new Promise(resolve => { performanceTraffic.releaseManual = resolve; });
+          performanceTraffic.releaseManual = null;
+          currentPerformance = { ...performanceSample, timestamp: '2026-12-03T10:15:40.000Z' };
+          data = currentPerformance;
+          break;
         case '/api/snapshot': data = { success: true }; break;
         case '/api/optimize': operationId = req.postDataJSON().operationId; running = true; data = { operationId }; break;
         case '/api/status': data = { operationId, operation: 'optimize', running, phase: running ? 'applying' : 'done', progress: running ? 35 : 100, log: ['[OK] Mocked UI operation only'], result: running ? null : { exitCode: 0 } }; break;
@@ -93,10 +211,12 @@ async function assertExit(page, label) {
     };
     await page.route('**/api/**', fixtureAPI);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
-    await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
+    await page.getByRole('heading', { name: '系统资源总览', exact: true }).waitFor();
     await page.getByRole('button', { name: '当前预设：当前系统状态' }).waitFor({ state: 'visible' });
     await page.waitForFunction(() => !document.querySelector('main').getAttribute('aria-busy') || document.querySelector('main').getAttribute('aria-busy') === 'false');
     await page.evaluate(() => document.fonts.ready);
+    await runDashboardChecks(page, performanceTraffic);
+    console.log('Dashboard passed: independent keyboard navigation, 1600–1920 px layout, day/night, 390 px scroll, manual refresh pauses automatic polling');
     if (!process.env.ARINOX_NEW_ONLY) {
     const metrics = () => page.evaluate(() => ({ overflow: document.documentElement.scrollWidth > innerWidth, background: getComputedStyle(document.querySelector('.optimizer-theme')).backgroundColor, radius: getComputedStyle(document.querySelector('.ax-button')).borderRadius, font: getComputedStyle(document.querySelector('h1')).fontFamily }));
     const day = await metrics();
@@ -197,7 +317,7 @@ async function assertExit(page, label) {
     await page.screenshot({ path: path.join(artifacts, 'mobile-day.png'), fullPage: true });
 
     // All 14 navigation entries remain reachable and update the selected category.
-    const navigation = page.getByRole('navigation', { name: '优化分类' }).getByRole('button');
+    const navigation = page.getByRole('navigation', { name: '系统优化' }).getByRole('button');
     assert.equal(await navigation.count(), 14);
     for (let index = 0; index < 14; index++) {
       const item = navigation.nth(index);
@@ -208,7 +328,7 @@ async function assertExit(page, label) {
     // Read-only capabilities and malformed stored configuration must still gate writes.
     mutationsEnabled = false;
     await page.reload();
-    await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
+    await page.getByRole('heading', { name: '系统资源总览', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: '执行优化', exact: true }).isDisabled(), true);
     assert.equal(await page.getByRole('button', { name: '恢复设置', exact: true }).isDisabled(), true);
     await page.evaluate(() => localStorage.setItem('win11-optimizer-config', '{original-broken-record'));
@@ -277,6 +397,7 @@ async function assertExit(page, label) {
     const ordinaryExit = await assertExit(page, 'Production seconds token');
     extra.push('production seconds token yields visible exit duration');
 
+    await page.getByRole('navigation', { name: '系统优化' }).getByRole('button', { name: 'Windows 更新', exact: true }).click();
     await page.getByRole('switch', { name: '设置Windows 自动更新目标状态' }).click();
     await observeExit(page);
     await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();

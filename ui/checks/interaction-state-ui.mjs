@@ -65,7 +65,7 @@ export async function runInteractionStateChecks({ page, status, preset, finishOp
     await unroute('**/api/status/all', waitStatus);
     passed.push('Current Space request disables controls, animates banner and restores focus');
 
-    await page.getByRole('navigation', { name: '优化分类' }).getByRole('button', { name: /^Windows 更新/ }).click();
+    await page.getByRole('navigation', { name: '系统优化' }).getByRole('button', { name: /^Windows 更新/ }).click();
     await page.waitForFunction(() => document.querySelector('[data-scene-active="true"]')?.dataset.motionState === 'open');
     const unknown = Object.fromEntries(Object.entries(status).map(([category, items]) => [category,
       Object.fromEntries(Object.entries(items).map(([id, item]) => [id, { ...item, available: false, currentValue: null }])),

@@ -22,6 +22,7 @@ interface RuntimeLogDialogProps {
 
 const OPERATION_LABELS: Record<string, string> = {
   optimize: "执行优化",
+  "quick-optimize": "一键优化",
   restore: "恢复设置",
   uninstall: "撤销优化",
   backup: "创建备份",

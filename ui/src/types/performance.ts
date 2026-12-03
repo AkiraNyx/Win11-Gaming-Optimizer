@@ -1,0 +1,51 @@
+export interface QuickOptimizationResult {
+  outcome: "applied" | "no-pressure" | "no-eligible-process" | "sample-unavailable" | "failed";
+  cpuPercent: number | null;
+  availableMB: number | null;
+  memoryPressure: boolean;
+  cpuPressure: boolean;
+  coverage?: { scanned: number; protected: number; eligible: number };
+  adjustments: Array<{ name: string; pid: number; cpu: boolean; memory: boolean }>;
+  durationSeconds: number;
+}
+
+export type QuickOptimizationState = QuickOptimizationResult | "pending" | "operation-busy" | "request-error" | null;
+
+export interface PerformanceSnapshot {
+  timestamp: string;
+  cpu: {
+    usagePercent: number | null;
+    logicalProcessors: number;
+  };
+  memory: {
+    totalMB: number;
+    availableMB: number;
+    usedMB: number;
+    usagePercent: number | null;
+  };
+  commit: {
+    usedMB: number;
+    limitMB: number;
+    usagePercent: number | null;
+  };
+  paging: {
+    pagefileUsagePercent: number | null;
+    pagesPerSecond: number | null;
+    nonpagedPoolMB: number | null;
+  };
+  gpu: {
+    name: string;
+    memoryTotalMB: number | null;
+    memoryUsedMB: number | null;
+    memoryFreeMB: number | null;
+    usagePercent: number | null;
+    temperatureC: number | null;
+    powerW: number | null;
+  } | null;
+  topProcesses: Array<{
+    name: string;
+    id: number;
+    workingSetMB: number;
+    privateMB: number | null;
+  }>;
+}

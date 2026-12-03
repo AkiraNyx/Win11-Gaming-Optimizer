@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 import { AnimatedCollapse, AnimatedSwitch } from "@/components/ui/animated-region";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { ClientOnly } from "@/components/client-only";
+import { PerformanceDashboard } from "@/components/dashboard/performance-dashboard";
+import { QuickOptimizationStatus } from "@/components/dashboard/quick-optimization-status";
 import { Footer } from "@/components/layout/footer";
 import { Header } from "@/components/layout/header";
 import { Sidebar } from "@/components/layout/sidebar";
@@ -25,6 +27,7 @@ import { apiFetch } from "@/lib/api";
 import { categories } from "@/lib/categories";
 import { countCategoryChanges, countChanges, exportToJSON, generatePresetConfig } from "@/lib/presets";
 import type { ConfigPresetLevel, PresetLevel } from "@/types/optimization";
+import type { QuickOptimizationResult, QuickOptimizationState } from "@/types/performance";
 import type { RestoreAvailabilityState, RuntimeCapabilities, RuntimeInitializationState } from "@/types/runtime";
 
 const PRESET_LABELS: Record<Exclude<ConfigPresetLevel, "custom">, string> = {
@@ -58,10 +61,12 @@ export default function Home() {
     configurationReady,
   } = useOptimizationConfig(systemStatus);
   const hardware = useHardwareDetect();
-  const [activeCategory, setActiveCategory] = useState(categories[0].id);
+  const [activeCategory, setActiveCategory] = useState("dashboard");
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [optimizeOpen, setOptimizeOpen] = useState(false);
+  const [quickOptimization, setQuickOptimization] = useState<QuickOptimizationState>(null);
+  const quickOptimizeInFlight = useRef(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [runtimeLogOpen, setRuntimeLogOpen] = useState(false);
   const [uninstallOpen, setUninstallOpen] = useState(false);
@@ -218,6 +223,11 @@ export default function Home() {
     setImportOpen(true);
   };
 
+  const openRuntimeLog = () => {
+    rememberTrigger(runtimeLogTriggerRef);
+    setRuntimeLogOpen(true);
+  };
+
   const pendingPresetSummary = pendingPreset
     ? countChanges(generatePresetConfig(pendingPreset), systemStatus)
     : null;
@@ -242,6 +252,45 @@ export default function Home() {
     if (freshStatus) syncCategoryToCurrent(categoryId, freshStatus);
   };
 
+  const handleQuickOptimize = async () => {
+    if (mutationsDisabled || quickOptimizeInFlight.current) return;
+    quickOptimizeInFlight.current = true;
+    setQuickOptimization("pending");
+    try {
+      const response = await apiFetch("/api/quick-optimize", { method: "POST" });
+      if (response.status === 409) {
+        setQuickOptimization("operation-busy");
+        return;
+      }
+      if (!response.ok) throw new Error("Quick optimization request failed");
+      const result: QuickOptimizationResult = await response.json();
+      if (!Array.isArray(result?.adjustments)
+        || !["applied", "no-pressure", "no-eligible-process", "sample-unavailable", "failed"].includes(result.outcome)) {
+        throw new Error("Invalid quick optimization response");
+      }
+      setQuickOptimization(result);
+    } catch {
+      setQuickOptimization("request-error");
+    } finally {
+      quickOptimizeInFlight.current = false;
+    }
+  };
+
+  const handleResourceAction = useCallback(async (action: "wslShutdown" | "memReductStop"): Promise<boolean> => {
+    try {
+      const response = await apiFetch("/api/resource-action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, operationId: crypto.randomUUID() }),
+      });
+      if (!response.ok) return false;
+      await refreshStatus();
+      return true;
+    } catch {
+      return false;
+    }
+  }, [refreshStatus]);
+
   return (
     <ClientOnly>
       <div className="optimizer-app">
@@ -255,8 +304,10 @@ export default function Home() {
             setRestoreOpen(true);
           }}
           onUninstall={() => { rememberTrigger(uninstallTriggerRef); setUninstallOpen(true); }}
+          onQuickOptimize={() => void handleQuickOptimize()}
+          quickOptimizeBusy={quickOptimization === "pending"}
           configActionsDisabled={!configurationReady}
-          disabled={interactionBusy}
+          disabled={interactionBusy || !configurationReady}
           disabledReason="正在读取系统状态，请稍候。"
           mutationDisabled={mutationsDisabled}
           mutationDisabledReason={mutationDisabledMessage}
@@ -285,6 +336,7 @@ export default function Home() {
             </div>
           </div>
         </div>
+        <QuickOptimizationStatus state={quickOptimization} onShowLog={openRuntimeLog} />
         <AnimatedCollapse open={interactionBusy}>
         {interactionBusy ? (
           <div className="flex items-center gap-2 border-b border-primary/20 bg-primary/5 px-4 py-2 text-xs text-foreground lg:px-6" role="status" aria-live="polite">
@@ -362,7 +414,7 @@ export default function Home() {
           <Sidebar
             activeCategory={activeCategory}
             onSelect={setActiveCategory}
-            onShowLog={() => { rememberTrigger(runtimeLogTriggerRef); setRuntimeLogOpen(true); }}
+            onShowLog={openRuntimeLog}
             changeCounts={categoryChangeCounts}
             hardware={hardware}
             logOpen={runtimeLogOpen}
@@ -371,7 +423,15 @@ export default function Home() {
           <main ref={mainRef} className="optimizer-main thin-scroll" aria-busy={interactionBusy}>
               <AnimatedSwitch identity={activeCategory} order={categories.findIndex(category => category.id === activeCategory)}>
               <div className="optimizer-category">
-                {currentCategory && (
+                {activeCategory === "dashboard" ? (
+                  <PerformanceDashboard
+                    mutationsDisabled={mutationsDisabled}
+                    mutationDisabledReason={mutationDisabledMessage}
+                    onQuickOptimize={() => void handleQuickOptimize()}
+                    quickOptimizeBusy={quickOptimization === "pending"}
+                    onResourceAction={handleResourceAction}
+                  />
+                ) : currentCategory ? (
                   <CategoryPanel
                     category={currentCategory}
                     config={config}
@@ -382,7 +442,7 @@ export default function Home() {
                     disabled={!configurationReady || interactionBusy}
                     syncing={statusLoading && statusRequestSource === currentCategory.id}
                   />
-                )}
+                ) : null}
               </div>
               </AnimatedSwitch>
           </main>

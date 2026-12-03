@@ -2,11 +2,14 @@
 
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
+const { EventEmitter, once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const { PassThrough } = require("node:stream");
 const test = require("node:test");
+const { createPerformanceMonitor } = require("./performance-monitor");
 
 const POWERSHELL_TEST_TIMEOUT_MS = 15_000;
 
@@ -264,6 +267,21 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.equal(runtimeBody.packageVersion, app.PACKAGE_VERSION);
     assert.equal(runtimeBody.windows.buildNumber, "26100");
 
+    const manualPerformance = { method: "POST", headers: authHeaders };
+    assert.equal((await request(port, "/api/performance/refresh", { method: "POST" })).status, 401);
+    assert.equal((await request(port, "/api/performance/refresh", { ...manualPerformance, body: { sample: 42 } })).status, 400);
+    const initialPerformance = await request(port, "/api/performance", { headers: authHeaders });
+    assert.equal(initialPerformance.status, 200, initialPerformance.body);
+    assert.equal(initialPerformance.headers["cache-control"], "no-store");
+    const refreshedPerformance = await request(port, "/api/performance/refresh", manualPerformance);
+    assert.equal(refreshedPerformance.status, 200, refreshedPerformance.body);
+    const initialSample = JSON.parse(initialPerformance.body);
+    const refreshedSample = JSON.parse(refreshedPerformance.body);
+    assert.ok(Date.parse(refreshedSample.timestamp) >= Date.parse(initialSample.timestamp));
+    assert.ok(refreshedSample.memory.totalMB > 0);
+    assert.ok(Array.isArray(refreshedSample.topProcesses));
+    assert.equal(startedServer.busy, false, "performance sampling must not block closing the app");
+
     const home = await request(port, "/");
     assert.equal(home.status, 200);
     assert.equal(home.headers["cache-control"], "no-cache");
@@ -311,6 +329,29 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
       body: { config, operationId: "00000000-0000-4000-8000-000000000001" },
     });
     assert.equal(deniedMutation.status, 503);
+    const unauthenticatedQuickOptimize = await request(port, "/api/quick-optimize", { method: "POST" });
+    assert.equal(unauthenticatedQuickOptimize.status, 401);
+    const quickOptimizeRequest = { method: "POST", headers: authHeaders };
+    for (const body of [{ preset: "balanced" }, { pid: 123 }, { operationId: "anything" }, []]) {
+      const invalidQuickOptimize = await request(port, "/api/quick-optimize", { ...quickOptimizeRequest, body });
+      assert.equal(invalidQuickOptimize.status, 400);
+    }
+    const quickOptimizeWithQuery = await request(port, "/api/quick-optimize?pid=123", quickOptimizeRequest);
+    assert.equal(quickOptimizeWithQuery.status, 400);
+    assert.equal((await request(port, "/api/quick-optimize", quickOptimizeRequest)).status, 503);
+    assert.equal((await request(port, "/api/quick-optimize", { ...quickOptimizeRequest, body: {} })).status, 503);
+    const invalidResourceAction = await request(port, "/api/resource-action", {
+      method: "POST",
+      headers: authHeaders,
+      body: { action: "unknown" },
+    });
+    assert.equal(invalidResourceAction.status, 400);
+    const deniedResourceAction = await request(port, "/api/resource-action", {
+      method: "POST",
+      headers: authHeaders,
+      body: { action: "wslShutdown", operationId: "00000000-0000-4000-8000-000000000002" },
+    });
+    assert.equal(deniedResourceAction.status, 503);
     const emptyUninstall = await request(port, "/api/uninstall", {
       method: "POST",
       headers: authHeaders,
@@ -399,6 +440,131 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
   const startedAt = Date.now();
   await assert.rejects(app.runPowerShell("Start-Sleep -Seconds 30", 100), /timed out/);
   assert.ok(Date.now() - startedAt < 10_000);
+});
+
+test("manual performance refresh waits for the automatic sample and resumes after a fresh result", async (context) => {
+  const child = Object.assign(new EventEmitter(), { exitCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  const commands = [];
+  const receivedCommand = new EventEmitter();
+  child.stdin.on("data", (data) => {
+    commands.push(data.toString("utf8"));
+    receivedCommand.emit("command");
+  });
+  child.stdin.on("end", () => {
+    child.exitCode = 0;
+    child.emit("close", 0);
+  });
+  const monitor = createPerformanceMonitor(() => child, async () => {}, { intervalMs: 20 });
+  context.after(() => monitor.close());
+  const report = (timestamp) => ({ timestamp, cpu: {}, memory: {}, commit: {}, paging: {}, topProcesses: [] });
+  const deliver = (result) => child.stdout.write(`${JSON.stringify(result)}\n`);
+
+  const automatic = monitor.read();
+  assert.deepEqual(commands, ["sample\n"]);
+  const manual = monitor.refresh();
+  assert.strictEqual(monitor.refresh(), manual);
+  const requestForFresh = once(receivedCommand, "command");
+  const first = report("2026-12-01T07:00:00.000Z");
+  deliver(first);
+  assert.deepEqual(await automatic, first);
+  await requestForFresh;
+  assert.deepEqual(commands, ["sample\n", "sample-now\n"]);
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  assert.deepEqual(commands, ["sample\n", "sample-now\n"]);
+
+  const resume = once(receivedCommand, "command");
+  const fresh = report("2026-12-01T07:00:01.000Z");
+  deliver(fresh);
+  assert.deepEqual(await manual, fresh);
+  assert.deepEqual(await monitor.read(), fresh);
+  await resume;
+  assert.deepEqual(commands, ["sample\n", "sample-now\n", "sample\n"]);
+});
+
+test("a failed performance sample recovers with a new worker", async (context) => {
+  const workers = [];
+  const monitor = createPerformanceMonitor(() => {
+    const child = Object.assign(new EventEmitter(), { exitCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    child.stdin.resume();
+    child.stdin.on("end", () => {
+      child.exitCode = 0;
+      child.emit("close", 0);
+    });
+    workers.push(child);
+    return child;
+  }, async () => {}, { intervalMs: 20 });
+  context.after(() => monitor.close());
+
+  const failure = monitor.read();
+  workers[0].stdout.write("invalid\n");
+  await assert.rejects(failure, /JSON|Unexpected token/);
+  const refresh = monitor.refresh();
+  await Promise.resolve();
+  assert.equal(workers.length, 2);
+  const result = { timestamp: "2026-12-01T07:00:00.000Z", cpu: {}, memory: {}, commit: {}, paging: {}, topProcesses: [] };
+  workers[1].stdout.write(`${JSON.stringify(result)}\n`);
+  assert.deepEqual(await refresh, result);
+});
+
+test("the Windows quick optimization launcher delivers its report separately from diagnostics", { timeout: 12_000 }, async (context) => {
+  const { readQuickOptimizationResult, spawnQuickOptimizationWorker } = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick ' &%-"));
+  const script = path.join(directory, "report.ps1");
+  const reportPath = path.join(directory, "result.json");
+  const report = { outcome: "no-pressure", cpuPercent: 24.5, availableMB: 4000, cpuPressure: false, memoryPressure: false, adjustments: [], durationSeconds: 0 };
+  fs.writeFileSync(script, [
+    "param([int]$OwnerProcessId, [string]$ReportPath)",
+    `if ($OwnerProcessId -ne ${process.pid}) { throw 'Unexpected owner process ID' }`,
+    "[IO.File]::WriteAllText(\"$ReportPath.log\", 'fixture diagnostic')",
+    `[IO.File]::WriteAllText("$ReportPath.tmp", '${JSON.stringify(report)}')`,
+    '[IO.File]::Move("$ReportPath.tmp", $ReportPath)',
+  ].join("\r\n"));
+  const child = spawnQuickOptimizationWorker(script, reportPath);
+  context.after(() => {
+    if (child.pid && child.exitCode === null) child.kill();
+    for (const filename of [script, reportPath, `${reportPath}.tmp`, `${reportPath}.log`]) fs.rmSync(filename, { force: true });
+    fs.rmdirSync(directory);
+  });
+  const [actual, [code]] = await Promise.all([readQuickOptimizationResult(child, reportPath, 8_000), once(child, "close")]);
+  assert.equal(code, 0);
+  assert.deepEqual(actual, report);
+  assert.equal(fs.readFileSync(`${reportPath}.log`, "utf8"), "fixture diagnostic");
+});
+
+test("quick optimization reads only the published result and rejects invalid, missing, or oversized reports", async (context) => {
+  const { readQuickOptimizationResult } = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick-report-"));
+  const reportPath = path.join(directory, "report.json");
+  const tempPath = `${reportPath}.tmp`;
+  context.after(() => {
+    fs.rmSync(reportPath, { force: true });
+    fs.rmSync(tempPath, { force: true });
+    fs.rmdirSync(directory);
+  });
+  const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null });
+  const result = {
+    outcome: "applied",
+    cpuPercent: 85,
+    availableMB: 1000,
+    memoryPressure: true,
+    cpuPressure: true,
+    coverage: { scanned: 150, protected: 100, eligible: 12 },
+    adjustments: [{ name: "后台进程", pid: 123, cpu: true, memory: true }],
+    durationSeconds: 45,
+  };
+  fs.writeFileSync(tempPath, JSON.stringify(result));
+  await assert.rejects(readQuickOptimizationResult(child, reportPath, 5), /timed out/);
+  fs.renameSync(tempPath, reportPath);
+  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), result);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...result, adjustments: [] }));
+  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...result, coverage: { scanned: 10, protected: 9, eligible: 2 } }));
+  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
+  fs.writeFileSync(reportPath, Buffer.alloc(1024 * 1024 + 1, 0x20));
+  await assert.rejects(readQuickOptimizationResult(child, reportPath), /size limit/);
+  fs.unlinkSync(reportPath);
+  child.exitCode = 1;
+  await assert.rejects(readQuickOptimizationResult(child, reportPath), /exited without a report/);
 });
 
 test("PowerShell descendant cleanup baseline", { timeout: 25_000 }, async () => {
