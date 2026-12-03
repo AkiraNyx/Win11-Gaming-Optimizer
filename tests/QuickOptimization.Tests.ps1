@@ -73,21 +73,44 @@ Assert-That ($snapshot.Count -gt 10 -and $null -ne $selfRow -and !$selfRow.Prote
 Assert-That (@($snapshot | Where-Object Protection -eq 'other-session').Count -gt 0) 'Native scan should count and protect processes outside the active session'
 $target = [Win11Optimizer.QuickNative+Target]::Open($self.Id, $self.StartTime.ToFileTimeUtc(), $sid)
 $threadId = $self.Threads[0].Id
-$child = $null
-$childTarget = $null
+$isClient = (Get-CimInstance Win32_OperatingSystem -Property ProductType).ProductType -eq 1
+$children = [Collections.Generic.List[Diagnostics.Process]]::new()
+
+function Get-NewChildSchedulingBaseline {
+    $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 15' -WindowStyle Hidden -PassThru
+    $children.Add($child)
+    $childTarget = [Win11Optimizer.QuickNative+Target]::Open($child.Id, $child.StartTime.ToFileTimeUtc(), $sid)
+    Assert-That ($null -ne $childTarget) 'The isolated child process must be openable'
+    try {
+        return [pscustomobject]@{
+            CpuSystemManaged = $childTarget.IsCpuSystemManaged()
+            MemoryPriority = $childTarget.ReadThreadMemoryPriority($child.Threads[0].Id)
+        }
+    } finally { $childTarget.Dispose() }
+}
+
 try {
     Assert-That ($null -ne $target -and $target.Alive) 'The current test process must be openable by its exact identity'
     Assert-That ($null -eq [Win11Optimizer.QuickNative+Target]::Open($self.Id, ($self.StartTime.ToFileTimeUtc() - 1), $sid)) 'A stale process identity must be rejected'
-    Assert-That ($target.ReadThreadMemoryPriority($threadId) -eq 5 -and $target.IsCpuSystemManaged()) 'The test process should start with default scheduling'
+    $originalMemory = $target.ReadThreadMemoryPriority($threadId)
+    $originalCpuManaged = $target.IsCpuSystemManaged()
+    $baselineChild = Get-NewChildSchedulingBaseline
     $target.Apply($true, [int[]]@($threadId))
-    Assert-That ($target.CpuApplied -and $target.MemoryApplied -and $target.ReadThreadMemoryPriority($threadId) -eq 4) 'Both native adjustments must succeed and be readable'
-    $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 15' -WindowStyle Hidden -PassThru
-    $childTarget = [Win11Optimizer.QuickNative+Target]::Open($child.Id, $child.StartTime.ToFileTimeUtc(), $sid)
-    Assert-That ($null -ne $childTarget -and $childTarget.IsCpuSystemManaged() -and $childTarget.ReadThreadMemoryPriority($child.Threads[0].Id) -eq 5) 'New children should retain default scheduling'
-    Assert-That ($target.Restore() -and $target.ReadThreadMemoryPriority($threadId) -eq 5 -and $target.IsCpuSystemManaged()) 'Both original values must be restored'
+    $expectedMemory = if ($target.MemoryApplied) { 4 } else { $originalMemory }
+    $expectedCpuManaged = $originalCpuManaged -and !$target.CpuApplied
+    Assert-That (!$target.CpuApplied -or $originalCpuManaged) 'CPU scheduling must preserve an existing policy'
+    Assert-That (!$target.MemoryApplied -or $originalMemory -eq 5) 'Memory scheduling must preserve an existing policy'
+    Assert-That ($target.ReadThreadMemoryPriority($threadId) -eq $expectedMemory -and $target.IsCpuSystemManaged() -eq $expectedCpuManaged) 'Each axis must reflect the applied adjustment or retain its original value'
+    # The app supports Windows client. A Server runner may expose different native QoS defaults or capabilities.
+    if ($isClient) {
+        Assert-That ($originalMemory -eq 5 -and $originalCpuManaged -and $target.CpuApplied -and $target.MemoryApplied) 'Both native adjustments must succeed on Windows client with default scheduling'
+    }
+    $adjustedChild = Get-NewChildSchedulingBaseline
+    Assert-That ($adjustedChild.CpuSystemManaged -eq $baselineChild.CpuSystemManaged -and $adjustedChild.MemoryPriority -eq $baselineChild.MemoryPriority) 'New children must not inherit the temporary adjustments'
+    Assert-That ($target.Restore() -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Both original values must be restored'
+    Write-Output "Native scheduling verified (client=$isClient, CPU adjusted=$($target.CpuApplied), memory adjusted=$($target.MemoryApplied))"
 } finally {
-    if ($childTarget) { $childTarget.Dispose() }
-    if ($child) {
+    foreach ($child in $children) {
         if (!$child.HasExited) { $child.Kill() }
         $child.Dispose()
     }
