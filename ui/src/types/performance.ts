@@ -1,5 +1,6 @@
 export interface QuickOptimizationResult {
   outcome: "applied" | "no-pressure" | "no-eligible-process" | "sample-unavailable" | "failed";
+  reason?: "independent-worker-unavailable";
   cpuPercent: number | null;
   availableMB: number | null;
   memoryPressure: boolean;

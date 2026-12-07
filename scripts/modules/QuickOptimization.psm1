@@ -43,6 +43,19 @@ namespace Win11Optimizer {
             public UIntPtr PeakWorkingSet, WorkingSet, PeakPagedPool, PagedPool,
                 PeakNonpagedPool, NonpagedPool, Pagefile, PeakPagefile;
         }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfo {
+            public uint Size;
+            public IntPtr Reserved, Desktop, Title;
+            public uint X, Y, Width, Height, Columns, Rows, Fill, Flags;
+            public ushort ShowWindow, ReservedSize;
+            public IntPtr ReservedBytes, StandardInput, StandardOutput, StandardError;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInformation {
+            public IntPtr Process, Thread;
+            public uint ProcessId, ThreadId;
+        }
 
         private const int ThreadMemoryPriority = 0;
         private const int ProcessPowerThrottling = 4;
@@ -72,6 +85,13 @@ namespace Win11Optimizer {
         [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
         [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll")] private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inJob);
+        [DllImport("kernel32.dll", EntryPoint = "IsProcessInJob", SetLastError = true)] private static extern bool IsChildInJob(SafeProcessHandle process, IntPtr job, out bool inJob);
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateProcessW(string application, StringBuilder command, IntPtr processAttributes,
+            IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory,
+            ref StartupInfo startup, out ProcessInformation child);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern uint ResumeThread(SafeWaitHandle thread);
+        [DllImport("kernel32.dll")] private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool Process32FirstW(SafeFileHandle snapshot, ref ProcessEntry entry);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool Process32NextW(SafeFileHandle snapshot, ref ProcessEntry entry);
@@ -95,6 +115,37 @@ namespace Win11Optimizer {
         public static bool CanRestoreAfterOwnerExit() {
             bool inJob;
             return IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob) && !inJob;
+        }
+
+        public static void RunIndependentRestorationWorker(string encodedCommand) {
+            string systemDirectory = Environment.SystemDirectory;
+            string exe = System.IO.Path.Combine(systemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            var command = new StringBuilder("\"" + exe + "\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodedCommand);
+            var startup = new StartupInfo { Size = (uint)Marshal.SizeOf(typeof(StartupInfo)) };
+            ProcessInformation info;
+            const uint createSuspended = 0x00000004, breakawayFromJob = 0x01000000, createNoWindow = 0x08000000;
+            // Windows grants the request only when the existing job policy permits it.
+            if (!CreateProcessW(exe, command, IntPtr.Zero, IntPtr.Zero, false,
+                createSuspended | breakawayFromJob | createNoWindow, IntPtr.Zero, systemDirectory, ref startup, out info)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            using (var process = new SafeProcessHandle(info.Process, true))
+            using (var thread = new SafeWaitHandle(info.Thread, true)) {
+                bool resumed = false;
+                try {
+                    bool inJob;
+                    if (!IsChildInJob(process, IntPtr.Zero, out inJob)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    if (inJob) throw new InvalidOperationException("Windows kept the restoration worker in a job.");
+                    if (ResumeThread(thread) == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    resumed = true;
+                    if (WaitForSingleObject(process, uint.MaxValue) != WaitSignaled) {
+                        throw new InvalidOperationException("Could not wait for the independent restoration worker.");
+                    }
+                } finally {
+                    // Only terminate our own suspended child, before any PowerShell code can run.
+                    if (!resumed) TerminateProcess(process, 1);
+                }
+            }
         }
 
         public static int ForegroundWindowOwner() {

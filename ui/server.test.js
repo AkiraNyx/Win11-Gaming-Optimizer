@@ -573,6 +573,11 @@ test("quick optimization reads only the published result and rejects invalid, mi
   await assert.rejects(readQuickOptimizationResult(child, reportPath, 5), /timed out/);
   fs.renameSync(tempPath, reportPath);
   assert.deepEqual(await readQuickOptimizationResult(child, reportPath), result);
+  const denied = { ...result, outcome: "failed", reason: "independent-worker-unavailable", adjustments: [], durationSeconds: 0 };
+  fs.writeFileSync(reportPath, JSON.stringify(denied));
+  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), denied);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...result, reason: denied.reason }));
+  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
   fs.writeFileSync(reportPath, JSON.stringify({ ...result, adjustments: [] }));
   await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
   fs.writeFileSync(reportPath, JSON.stringify({ ...result, coverage: { scanned: 10, protected: 9, eligible: 2 } }));

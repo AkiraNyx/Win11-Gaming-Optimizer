@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-param([Parameter(Mandatory)][int]$OwnerProcessId, [string]$ReportPath)
+param([Parameter(Mandatory)][int]$OwnerProcessId, [string]$ReportPath, [switch]$IndependentRetry)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -20,6 +20,7 @@ $mutex = $null
 $locked = $false
 $reported = $false
 $mutationAuthorized = $false
+$delegated = $false
 
 function Write-QuickReportFile([string]$Path, $Value) {
     [IO.File]::WriteAllText("$Path.tmp", ($Value | ConvertTo-Json -Depth 4 -Compress))
@@ -132,7 +133,27 @@ try {
     $result.outcome = 'no-eligible-process'
     $plan = @($planResult.Entries | Sort-Object -Property @{ Expression = 'CpuShare'; Descending = $true }, @{ Expression = { $_.Process.WorkingSet }; Descending = $true })
     if ($plan.Count -eq 0) { return }
-    if (![Win11Optimizer.QuickNative]::CanRestoreAfterOwnerExit()) { throw 'An independent restore worker is unavailable' }
+    if (![Win11Optimizer.QuickNative]::CanRestoreAfterOwnerExit()) {
+        $result.reason = 'independent-worker-unavailable'
+        if ($IndependentRetry -or !$ReportPath) { throw 'An independent restore worker is unavailable' }
+
+        # The replacement must acquire the same session lock and cancellation gate itself.
+        $mutex.ReleaseMutex()
+        $locked = $false
+        if ($owner.HasExited -or [IO.File]::Exists("$ReportPath.gate")) {
+            throw 'Quick optimization was cancelled before starting the restoration worker'
+        }
+        $scriptPath = $PSCommandPath.Replace("'", "''")
+        $resultPath = $ReportPath.Replace("'", "''")
+        $invocation = "& '$scriptPath' -OwnerProcessId $OwnerProcessId -ReportPath '$resultPath' -IndependentRetry"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invocation))
+        [Win11Optimizer.QuickNative]::RunIndependentRestorationWorker($encoded)
+        if (!$owner.HasExited -and ![IO.File]::Exists($ReportPath)) {
+            throw 'The independent restoration worker exited without a result'
+        }
+        $delegated = $true
+        return
+    }
 
     $beforeMutation = [Action]{
         if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
@@ -224,7 +245,9 @@ try {
     $result.outcome = 'failed'
     $result.adjustments = @()
     $result.durationSeconds = 0
-    Write-QuickDiagnostic $_.Exception.Message
+    if ($result.Contains('reason')) {
+        Write-QuickDiagnostic ('An independent restore worker is unavailable: ' + $_.Exception.Message)
+    } else { Write-QuickDiagnostic $_.Exception.Message }
 } finally {
     try {
         Complete-QuickRestoration
@@ -233,7 +256,9 @@ try {
         if ($mutex) { $mutex.Dispose() }
         $ownerExited = $owner -and $owner.HasExited
         if ($owner) { $owner.Dispose() }
-        if ($ownerExited -and $ReportPath -and $targets.Count -eq 0) {
+        if ($delegated) {
+            # The replacement owns the reports and any diagnostics needed after owner exit.
+        } elseif ($ownerExited -and $ReportPath -and $targets.Count -eq 0) {
             foreach ($suffix in @('', '.tmp', '.log', '.gate', '.active', '.active.tmp', '.restore', '.restore.tmp')) {
                 Remove-Item -LiteralPath "$ReportPath$suffix" -ErrorAction SilentlyContinue
             }

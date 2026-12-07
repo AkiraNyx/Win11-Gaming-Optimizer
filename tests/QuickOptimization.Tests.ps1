@@ -95,6 +95,33 @@ try {
 }
 
 Initialize-QuickOptimizationNative
+$launchProbe = Join-Path ([IO.Path]::GetTempPath()) ('win11opt-restoration-probe-' + [Guid]::NewGuid().ToString('N') + '.txt')
+try {
+    $probeCommand = "[IO.File]::WriteAllText('" + $launchProbe.Replace("'", "''") + "', 'completed')"
+    $encodedProbe = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probeCommand))
+    $alreadyIndependent = [Win11Optimizer.QuickNative]::CanRestoreAfterOwnerExit()
+    $launchDenied = $false
+    try {
+        [Win11Optimizer.QuickNative]::RunIndependentRestorationWorker($encodedProbe)
+    } catch {
+        $reason = $_.Exception.GetBaseException()
+        if ($alreadyIndependent -or !(
+            $reason.Message -eq 'Windows kept the restoration worker in a job.' -or
+            ($reason -is [System.ComponentModel.Win32Exception] -and $reason.NativeErrorCode -eq 5)
+        )) { throw }
+        $launchDenied = $true
+    }
+    if ($launchDenied) {
+        Assert-That (![IO.File]::Exists($launchProbe)) 'A restoration worker still subject to job policy must not execute'
+        Write-Output 'Independent restoration worker was refused before executing the fixture.'
+    } else {
+        Assert-That ([IO.File]::Exists($launchProbe) -and [IO.File]::ReadAllText($launchProbe) -eq 'completed') 'The detached restoration worker must execute and finish before the launcher returns'
+        Write-Output 'Independent restoration worker executed and finished the fixture.'
+    }
+} finally {
+    if ([IO.File]::Exists($launchProbe)) { [IO.File]::Delete($launchProbe) }
+}
+
 $self = [Diagnostics.Process]::GetCurrentProcess()
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value

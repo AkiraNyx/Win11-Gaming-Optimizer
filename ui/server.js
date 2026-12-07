@@ -890,6 +890,7 @@ function parseQuickOptimizationResult(contents) {
       && [coverage.scanned, coverage.protected, coverage.eligible].every((value) => Number.isSafeInteger(value) && value >= 0)
       && coverage.protected + coverage.eligible <= coverage.scanned);
     if (QUICK_OPTIMIZE_MESSAGES.has(result?.outcome)
+      && (result.reason === undefined || (result.outcome === "failed" && result.reason === "independent-worker-unavailable"))
       && validMetric(result.cpuPercent) && !(result.cpuPercent > 100)
       && validMetric(result.availableMB)
       && validCoverage

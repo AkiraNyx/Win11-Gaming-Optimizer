@@ -27,7 +27,11 @@ function statusMessage(state: QuickOptimizationState): string | null {
     case "sample-unavailable":
       return "暂时无法获得有效的负载或应用活动数据，请稍后重试。";
     case "failed":
-      return state.operationId ? "一键优化未完成，正在等待确认临时调整已恢复。" : "一键优化未完成。";
+      if (state.operationId) return "一键优化未完成，正在等待确认临时调整已恢复。";
+      if (state.reason === "independent-worker-unavailable") {
+        return "当前启动环境无法让恢复工作进程独立运行。请关闭优化器，再从 Windows 文件资源管理器重新打开。";
+      }
+      return "一键优化未完成。";
   }
 }
 

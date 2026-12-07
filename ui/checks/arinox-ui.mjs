@@ -155,6 +155,7 @@ async function runNoticeChecks(page) {
     const applied = test.outcome === 'applied';
     return route.fulfill({ json: {
       outcome: test.outcome,
+      ...(test.reason ? { reason: test.reason, coverage: { scanned: 396, protected: 362, eligible: 2 } } : {}),
       cpuPercent: applied ? 88 : null,
       availableMB: applied ? 1900 : null,
       memoryPressure: applied,
@@ -256,6 +257,16 @@ async function runNoticeChecks(page) {
     await page.keyboard.press('Escape');
     await logDialog.waitFor({ state: 'detached' });
     assert.equal(await logTrigger.evaluate(node => node === document.activeElement), true);
+    test = { outcome: 'failed', reason: 'independent-worker-unavailable' };
+    await quick.click();
+    await notice.getByText('当前启动环境无法让恢复工作进程独立运行。请关闭优化器，再从 Windows 文件资源管理器重新打开。', { exact: true }).waitFor();
+    assert.equal(await logTrigger.isVisible(), true);
+    await notice.locator('summary').press('Enter');
+    await notice.getByText('扫描进程', { exact: true }).waitFor();
+    await notice.getByText('396', { exact: true }).waitFor();
+    await notice.getByText('符合调度条件', { exact: true }).waitFor();
+    assert.equal(await quick.getAttribute('aria-busy'), 'false');
+    test = tests.at(-1);
     failedWithLease = true;
     restoreOutcome = 'restoring';
     await quick.click();
