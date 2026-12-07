@@ -618,7 +618,8 @@ test("protected storage refuses to adopt an existing inherited directory", async
   context.after(() => fs.rmdirSync(directory));
   const result = await app.runPowerShell(app.buildSecureDirectoryCommand(directory, true), POWERSHELL_TEST_TIMEOUT_MS);
   assert.notEqual(result.code, 0);
-  assert.match(result.stderr || result.stdout, /Protected storage requires/);
+  // Depending on the temp parent's ACL, the fixture can fail the root or the ACE check first.
+  assert.match(result.stderr || result.stdout, /Protected storage requires|Untrusted access rule in protected storage|Missing protected storage permissions/);
 });
 
 test("protected storage accepts its sealed descriptor and inherited children", { timeout: 30_000 }, async (context) => {
