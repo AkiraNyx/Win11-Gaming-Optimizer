@@ -13,7 +13,7 @@ import {
 import { Play, CheckCircle, XCircle, Loader2, Terminal, RotateCcw } from "lucide-react";
 import type { PresetConfig, PresetLevel } from "@/types/optimization";
 import type { HardwareInfo } from "@/types/hardware";
-import { useSnapshotHistory } from "@/hooks/use-snapshot-history";
+import { saveSnapshot } from "@/lib/snapshots";
 import { apiFetch } from "@/lib/api";
 import { getMutationErrorMessage } from "@/lib/api-errors";
 import { useWindowCloseBlock } from "@/hooks/use-window-close-block";
@@ -37,7 +37,7 @@ interface OptimizeDialogProps {
   config: PresetConfig;
   preset: PresetLevel;
   hardware: HardwareInfo;
-  onComplete?: () => Promise<boolean>;
+  onComplete?: (succeeded: boolean) => Promise<boolean>;
   onReturnFocus?: () => void;
 }
 
@@ -65,7 +65,6 @@ export function OptimizeDialog({
   const completionNotifiedRef = useRef(false);
   const operationIdRef = useRef<string | null>(null);
   const pollFailureCountRef = useRef(0);
-  const { saveSnapshot } = useSnapshotHistory();
   useWindowCloseBlock(open && (!!status?.running || restarting || finalizing));
 
   const stopPolling = useCallback(() => {
@@ -103,14 +102,14 @@ export function OptimizeDialog({
       if (!nextStatus.running) {
         stopPolling();
         if (
-          nextStatus.phase === "done"
-          && nextStatus.result?.exitCode === 0
+          (nextStatus.phase === "done" || nextStatus.phase === "error")
+          && Number.isInteger(nextStatus.result?.exitCode)
           && !completionNotifiedRef.current
         ) {
           completionNotifiedRef.current = true;
           setFinalizing(true);
           try {
-            const refreshed = await onComplete?.();
+            const refreshed = await onComplete?.(nextStatus.phase === "done" && nextStatus.result?.exitCode === 0);
             setRefreshWarning(refreshed === false);
           } catch {
             setRefreshWarning(true);
@@ -351,7 +350,7 @@ export function OptimizeDialog({
               ) : null}
               {refreshWarning ? (
                 <Alert variant="warning" role="status">
-                  优化已完成，但系统状态重新读取失败。请稍后选择“当前”重试。
+                  无法重新读取系统状态或恢复记录。请稍后选择“当前”重试系统状态，或打开“恢复设置”重试记录。
                 </Alert>
               ) : null}
               {resultUnknown ? (

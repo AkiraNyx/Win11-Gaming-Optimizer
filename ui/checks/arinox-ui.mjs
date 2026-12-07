@@ -138,6 +138,8 @@ async function runDashboardChecks(page, performanceTraffic) {
 
 async function runNoticeChecks(page) {
   const quickPath = '**/api/quick-optimize';
+  const operationId = '674553e4-61a9-4f7c-8fdd-5cdb1ec2ab59';
+  const restorePath = `${quickPath}/${operationId}`;
   const statusPath = '**/api/status';
   const tests = [
     { outcome: 'no-pressure', tone: 'info', message: '无需调整', token: '--ax-color-accent-text' },
@@ -146,6 +148,8 @@ async function runNoticeChecks(page) {
     { outcome: 'failed', tone: 'danger', message: '一键优化未完成', token: '--ax-color-danger' },
   ];
   let test;
+  let restoreOutcome = 'restoring';
+  let failedWithLease = false;
   const quickFixture = route => {
     assert.equal(route.request().method(), 'POST');
     const applied = test.outcome === 'applied';
@@ -157,6 +161,15 @@ async function runNoticeChecks(page) {
       cpuPressure: applied,
       adjustments: applied ? [{ name: 'TestBackgroundApp', pid: 701, cpu: true, memory: true }] : [],
       durationSeconds: applied ? 45 : 0,
+      ...(applied || failedWithLease ? { operationId } : {}),
+    } });
+  };
+  const restoreFixture = route => {
+    assert.equal(route.request().method(), 'GET');
+    if (restoreOutcome === 'expired') return route.fulfill({ status: 404, json: { error: 'No recent status' } });
+    return route.fulfill({ json: {
+      outcome: restoreOutcome,
+      remaining: restoreOutcome === 'restore-failed' ? [{ name: 'TestRemainingApp', pid: 701 }] : [],
     } });
   };
   const logFixture = route => route.fulfill({ json: {
@@ -165,9 +178,12 @@ async function runNoticeChecks(page) {
   const viewport = page.viewportSize();
   await page.setViewportSize({ width: 1920, height: 900 });
   await page.route(quickPath, quickFixture);
+  await page.route(restorePath, restoreFixture);
   await page.route(statusPath, logFixture);
   try {
+    await page.getByRole('button', { name: '实时总览', exact: true }).click();
     const quick = page.locator('.optimizer-header').getByRole('button', { name: '一键优化', exact: true });
+    const stopWsl = page.getByRole('button', { name: '停止 WSL / Docker', exact: true });
     const notice = page.locator('.optimizer-app-notice[data-slot="alert"]');
     const colors = [];
     for (const theme of ['day', 'night']) {
@@ -175,6 +191,7 @@ async function runNoticeChecks(page) {
       await page.waitForFunction(value => document.querySelector('.optimizer-theme')?.dataset.theme === value, theme);
       await page.waitForFunction(() => document.querySelector('.optimizer-theme')?.dataset.themeMotion !== 'running');
       for (test of tests) {
+        restoreOutcome = 'restoring';
         await quick.click();
         const result = notice.and(page.locator(`[data-tone="${test.tone}"]`)).filter({ hasText: test.message });
         await result.waitFor();
@@ -212,6 +229,19 @@ async function runNoticeChecks(page) {
           await summary.press('Space');
           assert.equal(await details.getAttribute('open'), null);
         }
+        if (test.outcome === 'applied') {
+          assert.equal(await quick.getAttribute('aria-busy'), 'true');
+          assert.equal(await stopWsl.isEnabled(), true);
+          restoreOutcome = theme === 'day' ? 'restored' : 'restore-failed';
+          if (theme === 'day') {
+            await notice.getByText('一键优化的临时调整均已恢复。', { exact: true }).waitFor();
+          } else {
+            await notice.getByText('一键优化的临时调整未能全部恢复，请查看运行日志。', { exact: true }).waitFor();
+            await notice.locator('summary').press('Enter');
+            await notice.getByRole('list', { name: '尚未确认恢复的进程' }).getByText('TestRemainingApp（PID 701）').waitFor();
+          }
+          assert.equal(await quick.getAttribute('aria-busy'), 'false');
+        }
       }
       colors.push(resultColors);
       if (theme === 'day') await page.getByRole('button', { name: '切换夜间主题' }).click();
@@ -226,9 +256,24 @@ async function runNoticeChecks(page) {
     await page.keyboard.press('Escape');
     await logDialog.waitFor({ state: 'detached' });
     assert.equal(await logTrigger.evaluate(node => node === document.activeElement), true);
+    failedWithLease = true;
+    restoreOutcome = 'restoring';
+    await quick.click();
+    await notice.getByText('一键优化未完成，正在等待确认临时调整已恢复。', { exact: true }).waitFor();
+    assert.equal(await quick.getAttribute('aria-busy'), 'true');
+    assert.equal(await stopWsl.isDisabled(), true);
+    restoreOutcome = 'restored';
+    await notice.getByText('一键优化未完成。已开始的临时调整均已恢复。', { exact: true }).waitFor();
+    assert.equal(await logTrigger.isVisible(), true);
+    assert.equal(await stopWsl.isEnabled(), true);
+    restoreOutcome = 'expired';
+    await quick.click();
+    await notice.getByText('无法确认一键优化的恢复结果。', { exact: true }).waitFor();
+    assert.equal(await quick.getAttribute('aria-busy'), 'false');
     await page.getByRole('button', { name: '切换日间主题' }).click();
   } finally {
     await page.unroute(quickPath, quickFixture);
+    await page.unroute(restorePath, restoreFixture);
     await page.unroute(statusPath, logFixture);
     await page.setViewportSize(viewport);
   }

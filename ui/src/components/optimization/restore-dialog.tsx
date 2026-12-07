@@ -44,34 +44,41 @@ export function RestoreDialog({ open, onOpenChange, availability, onRefreshAvail
       kind: "pending",
       text: mode === "system" ? "正在启动 Windows 系统还原…" : "正在恢复最近一次优化前的设置…",
     });
+    let refreshed = true;
     try {
       const res = await apiFetch("/api/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(mode === "system" ? { useSystemRestore: true } : {}) });
       const d = await res.json() as { success?: boolean; code?: string };
+      if (d.code === "INVALID_RESTORE_HISTORY") {
+        await onRefreshAvailability();
+        setMessage({ kind: "error", text: "恢复记录无法验证。请查看运行日志。" });
+        return;
+      }
       if (d.code === "NO_RESTORE_RECORD") {
         await onRefreshAvailability();
         setMessage({ kind: "warning", text: "尚无可恢复的优化记录。请先执行优化，再尝试恢复。" });
         return;
       }
-      if (!res.ok || !d.success) throw new Error(getMutationErrorMessage(res, "恢复未完成，请查看服务日志。"));
-      let refreshed = true;
-      try {
-        refreshed = (await onComplete?.()) !== false;
-      } catch {
-        refreshed = false;
+      if (typeof d.success === "boolean") {
+        try {
+          refreshed = (await onComplete?.()) !== false;
+        } catch {
+          refreshed = false;
+        }
       }
+      if (!res.ok || !d.success) throw new Error(getMutationErrorMessage(res, "恢复未完成，请查看服务日志。"));
       const completedText = mode === "system"
         ? "Windows 系统还原已启动，请按系统提示重启电脑完成。"
         : "最近一次优化记录已恢复，建议重启电脑。";
       const refreshWarning = mode === "system"
-        ? "Windows 系统还原已启动，但系统状态重新读取失败。请按系统提示完成还原，并在之后选择“当前”重试。"
-        : "最近一次优化记录已恢复，但系统状态重新读取失败。请稍后选择“当前”重试。";
+        ? "Windows 系统还原已启动，但系统状态或恢复记录未能重新读取。请先按系统提示完成还原。"
+        : "最近一次优化记录已恢复，但系统状态或恢复记录未能重新读取。";
       setMessage(refreshed
         ? { kind: "success", text: completedText }
         : { kind: "warning", text: refreshWarning });
     } catch (error) {
       setMessage({
         kind: "error",
-        text: `恢复失败：${error instanceof Error ? error.message : "无法连接服务"}`,
+        text: `恢复失败：${error instanceof Error ? error.message : "无法连接服务"}${refreshed ? "" : " 未能重新读取系统状态或恢复记录。"}`,
       });
     } finally {
       setLoadingMode(null);

@@ -68,6 +68,7 @@ namespace Win11Optimizer {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
         [DllImport("kernel32.dll")] private static extern bool GetSystemTimes(out FileTime idle, out FileTime kernel, out FileTime user);
+        [DllImport("kernel32.dll")] private static extern ushort GetActiveProcessorGroupCount();
         [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
         [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll")] private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inJob);
@@ -202,12 +203,14 @@ namespace Win11Optimizer {
         public sealed class LoadSample {
             public long CpuTotal, CpuIdle;
             public ulong MemoryTotal, MemoryAvailable;
+            public bool UsesProcessorGroups;
+            public double? CpuPercent;
         }
 
         public static LoadSample SampleLoad() {
-            var result = new LoadSample();
+            var result = new LoadSample { UsesProcessorGroups = GetActiveProcessorGroupCount() > 1 };
             FileTime idle, kernel, user;
-            if (GetSystemTimes(out idle, out kernel, out user)) {
+            if (!result.UsesProcessorGroups && GetSystemTimes(out idle, out kernel, out user)) {
                 result.CpuIdle = idle.Ticks;
                 result.CpuTotal = kernel.Ticks + user.Ticks;
             }
@@ -269,10 +272,15 @@ namespace Win11Optimizer {
             }
 
             public void Apply(bool cpu, int[] threadIds) {
+                Apply(cpu, threadIds, null);
+            }
+
+            public void Apply(bool cpu, int[] threadIds, Action beforeMutation) {
                 if (!Alive) return;
                 PowerState power;
                 if (cpu && IsCpuSystemManaged()) {
                     var eco = new PowerState { Version = 1, Control = ExecutionSpeed, State = ExecutionSpeed };
+                    if (beforeMutation != null) beforeMutation();
                     changedCpu = WritePower(handle, ProcessPowerThrottling, ref eco, 12);
                     CpuApplied = changedCpu && ReadPowerState(out power) && power.Control == eco.Control && power.State == eco.State;
                     if (changedCpu && !CpuApplied) throw new InvalidOperationException("Unable to verify process EcoQoS");
@@ -283,8 +291,9 @@ namespace Win11Optimizer {
                     try {
                         uint value = BelowNormalMemory;
                         if (thread.IsInvalid || GetProcessIdOfThread(thread) != pid || !Alive
-                            || ReadThreadMemory(thread) != NormalMemory
-                            || !SetThreadInformation(thread, ThreadMemoryPriority, ref value, 4)) continue;
+                            || ReadThreadMemory(thread) != NormalMemory) continue;
+                        if (beforeMutation != null) beforeMutation();
+                        if (!SetThreadInformation(thread, ThreadMemoryPriority, ref value, 4)) continue;
                         memoryThreads.Add(thread);
                         MemoryApplied = ReadThreadMemory(thread) == value;
                         thread = null;
@@ -333,10 +342,16 @@ function Get-QuickOptimizationPressure {
     param($Before, $After)
 
     $cpu = $null
-    $total = $After.CpuTotal - $Before.CpuTotal
-    $idle = $After.CpuIdle - $Before.CpuIdle
-    if ($Before.CpuTotal -gt 0 -and $total -gt 0 -and $idle -ge 0 -and $idle -le $total) {
-        $cpu = 100 * (1 - ($idle / $total))
+    if ($After.UsesProcessorGroups) {
+        if ($null -ne $After.CpuPercent -and $After.CpuPercent -ge 0 -and $After.CpuPercent -le 100) {
+            $cpu = $After.CpuPercent
+        }
+    } else {
+        $total = $After.CpuTotal - $Before.CpuTotal
+        $idle = $After.CpuIdle - $Before.CpuIdle
+        if ($Before.CpuTotal -gt 0 -and $total -gt 0 -and $idle -ge 0 -and $idle -le $total) {
+            $cpu = 100 * (1 - ($idle / $total))
+        }
     }
     $available = if ($After.MemoryTotal -gt 0) { [int][math]::Floor($After.MemoryAvailable / 1MB) } else { $null }
     $memoryThreshold = [math]::Min(4GB, $After.MemoryTotal * 0.15)
@@ -348,6 +363,36 @@ function Get-QuickOptimizationPressure {
         memoryPressure = $Before.MemoryTotal -gt 0 -and $After.MemoryTotal -gt 0 -and
             $Before.MemoryAvailable -lt $memoryThreshold -and $After.MemoryAvailable -lt $memoryThreshold
     }
+}
+
+function Get-QuickOptimizationLoad {
+    $load = [Win11Optimizer.QuickNative]::SampleLoad()
+    if ($load.UsesProcessorGroups) {
+        Import-Module -Name (Join-Path $PSScriptRoot 'PerformanceStatus.psm1') -Scope Local -ErrorAction Stop
+        $load.CpuPercent = PerformanceStatus\Get-PerformanceCpuPercent
+    }
+    return $load
+}
+
+function Enter-QuickOptimizationGate {
+    param([Parameter(Mandatory)][string]$ReportPath)
+
+    $gatePath = "$ReportPath.gate"
+    try {
+        $gate = [IO.File]::Open($gatePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    } catch [IO.IOException] {
+        if ([IO.File]::Exists($gatePath)) { return $false }
+        throw
+    }
+    try {
+        $claim = [Text.Encoding]::ASCII.GetBytes('apply')
+        $gate.Write($claim, 0, $claim.Length)
+        $gate.Flush($true)
+    } finally { $gate.Dispose() }
+
+    [IO.File]::WriteAllText("$ReportPath.active.tmp", 'apply')
+    [IO.File]::Move("$ReportPath.active.tmp", "$ReportPath.active")
+    return $true
 }
 
 function Get-QuickOptimizationSnapshot {
@@ -382,6 +427,7 @@ function Get-QuickOptimizationProtection {
     $verifiedParents = @{}
     $infrastructure = [Collections.Generic.List[int]]::new()
     $windowsRoot = [Environment]::GetFolderPath('Windows').TrimEnd('\') + '\'
+    $desktopLauncher = $windowsRoot + 'explorer.exe'
     $securityPath = '\\(?:Windows Defender(?: Advanced Threat Protection)?|Microsoft Defender|Microsoft\.SecHealthUI_[^\\]+|MicrosoftWindows\.Client\.[^\\]+|Microsoft\.Windows\.[^\\]+|Microsoft\.AAD\.BrokerPlugin_[^\\]+)\\'
     $securityVendor = '(?:^|[\\. _-])(?:mcafee|norton|avast|avg|eset|bitdefender|kaspersky|crowdstrike|sentinelone|malwarebytes|sophos|fortinet|cylance|trellix|palo alto networks|cisco secure client)(?:[\\. _-]|$)'
     $securityProcess = '^(?:mfe[a-z0-9]+|mcuicnt|mcshield|securityhealthsystray|msmpeng|nissrv|mssense)\.exe$'
@@ -444,9 +490,9 @@ function Get-QuickOptimizationProtection {
                 $id = $parentId
             }
         }
-        # A visible Windows shell must not protect everything it launched (such as Explorer's descendants).
+        # Explorer launches unrelated apps across the desktop; other protected owners still protect their children.
         $groupRoots = foreach ($id in $roots) {
-            if (!$protected.ContainsKey($id)) { $id }
+            if ($byId[$id].ImagePath -ne $desktopLauncher) { $id }
         }
         Add-QuickOptimizationTreeProtection @($groupRoots) $children $protected $group.Reason
     }
@@ -498,4 +544,4 @@ function Get-ActiveMemoryThreads {
     finally { $process.Dispose() }
 }
 
-Export-ModuleMember -Function Initialize-QuickOptimizationNative, Get-QuickOptimizationPressure, Get-QuickOptimizationSnapshot, Get-QuickOptimizationProtection, Get-QuickOptimizationPlan, Get-ActiveMemoryThreads
+Export-ModuleMember -Function Initialize-QuickOptimizationNative, Get-QuickOptimizationLoad, Get-QuickOptimizationPressure, Get-QuickOptimizationSnapshot, Get-QuickOptimizationProtection, Get-QuickOptimizationPlan, Get-ActiveMemoryThreads, Enter-QuickOptimizationGate

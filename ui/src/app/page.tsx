@@ -28,7 +28,7 @@ import { apiFetch } from "@/lib/api";
 import { categories } from "@/lib/categories";
 import { countCategoryChanges, countChanges, exportToJSON, generatePresetConfig } from "@/lib/presets";
 import type { ConfigPresetLevel, PresetLevel } from "@/types/optimization";
-import type { QuickOptimizationResult, QuickOptimizationState } from "@/types/performance";
+import type { QuickOptimizationRestoration, QuickOptimizationRestoreStatus, QuickOptimizationResult, QuickOptimizationState } from "@/types/performance";
 import type { RestoreAvailabilityState, RuntimeCapabilities, RuntimeInitializationState } from "@/types/runtime";
 
 const PRESET_LABELS: Record<Exclude<ConfigPresetLevel, "custom">, string> = {
@@ -68,6 +68,10 @@ export default function Home() {
   const [optimizeOpen, setOptimizeOpen] = useState(false);
   const [quickOptimization, setQuickOptimization] = useState<QuickOptimizationState>(null);
   const quickOptimizeInFlight = useRef(false);
+  const quickResult = typeof quickOptimization === "object" ? quickOptimization : null;
+  const activeQuickOperationId = quickResult?.restoration ? undefined : quickResult?.operationId;
+  const quickOptimizePending = quickOptimization === "pending" || (!!activeQuickOperationId && quickResult?.outcome === "failed");
+  const quickOptimizeBusy = quickOptimizePending || !!activeQuickOperationId;
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [runtimeLogOpen, setRuntimeLogOpen] = useState(false);
   const [uninstallOpen, setUninstallOpen] = useState(false);
@@ -95,12 +99,14 @@ export default function Home() {
   const runtimePollIdRef = useRef(0);
   const restoreRequestIdRef = useRef(0);
   const pendingFocusRef = useRef<HTMLElement | null>(null);
-  const refreshRuntimeCapabilities = useCallback(async (): Promise<RuntimeInitializationState | "request-error"> => {
+  const refreshRuntimeCapabilities = useCallback(async (retry = false): Promise<RuntimeInitializationState | "request-error"> => {
     const requestId = ++runtimeRequestIdRef.current;
     setRuntimeLoading(true);
     setRuntimeError(false);
     try {
-      const response = await apiFetch("/api/runtime");
+      const response = retry
+        ? await apiFetch("/api/runtime/retry", { method: "POST" })
+        : await apiFetch("/api/runtime");
       if (!response.ok) throw new Error("Runtime API unavailable");
       const capabilities = await response.json() as RuntimeCapabilities;
       if (!(["initializing", "ready", "error"] as const).includes(capabilities.state)) throw new Error("Invalid runtime response");
@@ -117,14 +123,14 @@ export default function Home() {
       return "request-error";
     }
   }, []);
-  const pollRuntimeCapabilities = useCallback(async () => {
+  const pollRuntimeCapabilities = useCallback(async (retry = false) => {
     const pollId = ++runtimePollIdRef.current;
-    let state = await refreshRuntimeCapabilities();
+    let state = await refreshRuntimeCapabilities(retry);
     while (state === "initializing" && pollId === runtimePollIdRef.current) {
       await new Promise((resolve) => setTimeout(resolve, 400));
+      if (pollId !== runtimePollIdRef.current) break;
       state = await refreshRuntimeCapabilities();
     }
-    return state === "ready";
   }, [refreshRuntimeCapabilities]);
   const refreshRestoreAvailability = useCallback(async (): Promise<RestoreAvailabilityState> => {
     const requestId = ++restoreRequestIdRef.current;
@@ -132,9 +138,9 @@ export default function Home() {
     try {
       const response = await apiFetch("/api/restore/availability");
       if (!response.ok) throw new Error("Restore availability API unavailable");
-      const data = await response.json() as { available?: boolean };
+      const data = await response.json() as { available?: boolean; invalidCount?: number };
       if (typeof data.available !== "boolean") throw new Error("Invalid restore availability response");
-      const nextState = data.available ? "available" : "empty";
+      const nextState = data.available ? "available" : (data.invalidCount ?? 0) > 0 ? "error" : "empty";
       if (requestId === restoreRequestIdRef.current) setRestoreAvailability(nextState);
       return nextState;
     } catch {
@@ -232,15 +238,14 @@ export default function Home() {
   const pendingPresetSummary = pendingPreset
     ? countChanges(generatePresetConfig(pendingPreset), systemStatus)
     : null;
-  const handleOptimizationComplete = useCallback(async () => {
-    resetExecutedCommands();
-    const [status] = await Promise.all([refreshStatus(), refreshRestoreAvailability()]);
-    return status !== null;
-  }, [refreshRestoreAvailability, refreshStatus, resetExecutedCommands]);
   const handleStatusRefreshComplete = useCallback(async () => {
-    const [status] = await Promise.all([refreshStatus(), refreshRestoreAvailability()]);
-    return status !== null;
+    const [status, availability] = await Promise.all([refreshStatus(), refreshRestoreAvailability()]);
+    return status !== null && availability !== "error";
   }, [refreshRestoreAvailability, refreshStatus]);
+  const handleOptimizationComplete = useCallback((succeeded: boolean) => {
+    if (succeeded) resetExecutedCommands();
+    return handleStatusRefreshComplete();
+  }, [handleStatusRefreshComplete, resetExecutedCommands]);
   useLayoutEffect(() => {
     if (interactionBusy || runtimeLoading || !pendingFocusRef.current) return;
     const target = pendingFocusRef.current;
@@ -253,8 +258,63 @@ export default function Home() {
     if (freshStatus) syncCategoryToCurrent(categoryId, freshStatus);
   };
 
+  useEffect(() => {
+    if (!activeQuickOperationId) return;
+    const controller = new AbortController();
+    const deadline = Date.now() + 75_000;
+    let nextPoll: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    const finish = (restoration: QuickOptimizationRestoration) => {
+      if (controller.signal.aborted) return;
+      setQuickOptimization(previous => (
+        typeof previous === "object" && previous?.operationId === activeQuickOperationId
+          ? { ...previous, restoration }
+          : previous
+      ));
+    };
+    const poll = async () => {
+      try {
+        const response = await apiFetch(`/api/quick-optimize/${encodeURIComponent(activeQuickOperationId)}`, {
+          cache: "no-store",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+        });
+        if (response.status === 404) {
+          finish({ outcome: "unknown", remaining: [] });
+          return;
+        }
+        if (!response.ok) throw new Error("Quick optimization restoration status unavailable");
+        const status = await response.json() as QuickOptimizationRestoreStatus;
+        if (!["restoring", "restored", "restore-failed"].includes(status?.outcome)
+          || !Array.isArray(status.remaining)
+          || (status.outcome === "restored" && status.remaining.length !== 0)
+          || !status.remaining.every(entry => entry && typeof entry.name === "string" && Number.isSafeInteger(entry.pid) && entry.pid > 0)) {
+          throw new Error("Invalid quick optimization restoration status");
+        }
+        if (status.outcome !== "restoring") {
+          finish(status);
+          return;
+        }
+        failures = 0;
+      } catch {
+        if (controller.signal.aborted) return;
+        failures++;
+      }
+      if (controller.signal.aborted) return;
+      if (failures >= 5 || Date.now() >= deadline) {
+        finish({ outcome: "unknown", remaining: [] });
+        return;
+      }
+      nextPoll = setTimeout(() => void poll(), 1_000);
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(nextPoll);
+    };
+  }, [activeQuickOperationId]);
+
   const handleQuickOptimize = async () => {
-    if (mutationsDisabled || quickOptimizeInFlight.current) return;
+    if (mutationsDisabled || quickOptimizeBusy || quickOptimizeInFlight.current) return;
     quickOptimizeInFlight.current = true;
     setQuickOptimization("pending");
     try {
@@ -269,7 +329,9 @@ export default function Home() {
         || !["applied", "no-pressure", "no-eligible-process", "sample-unavailable", "failed"].includes(result.outcome)) {
         throw new Error("Invalid quick optimization response");
       }
-      setQuickOptimization(result);
+      setQuickOptimization(result.outcome === "applied" && !result.operationId
+        ? { ...result, restoration: { outcome: "unknown", remaining: [] } }
+        : result);
     } catch {
       setQuickOptimization("request-error");
     } finally {
@@ -306,7 +368,7 @@ export default function Home() {
           }}
           onUninstall={() => { rememberTrigger(uninstallTriggerRef); setUninstallOpen(true); }}
           onQuickOptimize={() => void handleQuickOptimize()}
-          quickOptimizeBusy={quickOptimization === "pending"}
+          quickOptimizeBusy={quickOptimizeBusy}
           configActionsDisabled={!configurationReady}
           disabled={interactionBusy || !configurationReady}
           disabledReason="正在读取系统状态，请稍候。"
@@ -393,7 +455,10 @@ export default function Home() {
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => { pendingFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : currentPresetRef.current; void pollRuntimeCapabilities(); }}
+                onClick={() => {
+                  pendingFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : currentPresetRef.current;
+                  void pollRuntimeCapabilities(runtimeCapabilities?.state === "error");
+                }}
                 disabled={runtimeLoading}
               >
                 <RefreshCw className={runtimeLoading ? "size-3.5 animate-spin" : "size-3.5"} />
@@ -429,7 +494,8 @@ export default function Home() {
                     mutationsDisabled={mutationsDisabled}
                     mutationDisabledReason={mutationDisabledMessage}
                     onQuickOptimize={() => void handleQuickOptimize()}
-                    quickOptimizeBusy={quickOptimization === "pending"}
+                    quickOptimizeBusy={quickOptimizeBusy}
+                    quickOptimizePending={quickOptimizePending}
                     onResourceAction={handleResourceAction}
                   />
                 ) : currentCategory ? (

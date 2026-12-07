@@ -369,32 +369,28 @@ function Get-OptimizationManifestRecords {
         [Parameter(Mandatory = $true)][ValidateSet("Registry","Service","Operation")][string]$Collection
     )
 
-    switch ($Collection) {
+    $property = switch ($Collection) {
         "Registry" {
-            if ($null -ne $Manifest.PSObject.Properties["RegistryChanges"]) { return @($Manifest.RegistryChanges) }
-            if ($null -ne $Manifest.PSObject.Properties["Changes"]) { return @($Manifest.Changes) }
-            return @()
+            if ($null -ne $Manifest.PSObject.Properties["RegistryChanges"]) { $Manifest.PSObject.Properties["RegistryChanges"] }
+            else { $Manifest.PSObject.Properties["Changes"] }
         }
-        "Service" {
-            if ($null -ne $Manifest.PSObject.Properties["ServiceChanges"]) { return @($Manifest.ServiceChanges) }
-            return @()
-        }
-        "Operation" {
-            if ($null -ne $Manifest.PSObject.Properties["Operations"]) { return @($Manifest.Operations) }
-            return @()
-        }
+        "Service" { $Manifest.PSObject.Properties["ServiceChanges"] }
+        "Operation" { $Manifest.PSObject.Properties["Operations"] }
     }
+    if ($null -eq $property) { return @() }
+    if ($property.Value -isnot [array]) { throw "Manifest $Collection records must be a JSON array" }
+    return @($property.Value)
 }
 
 function Get-OptimizationManifestRestoreState {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)]$Manifest)
 
-    $unrestoredCount = 0
-    foreach ($collection in @("Registry", "Service", "Operation")) {
-        $unrestoredCount += @(Get-OptimizationManifestRecords -Manifest $Manifest -Collection $collection |
-            Where-Object { [string]$_.Status -ne "Restored" }).Count
-    }
+    $allowedSessionStatuses = @("Initializing", "Ready", "Applying", "Completed", "PartiallyFailed", "BackupFailed", "RestoreFailed", "Restored")
+    if ($allowedSessionStatuses -notcontains [string]$Manifest.Status) { throw "Change manifest has an invalid session status" }
+    if (-not $Manifest.CreatedAt) { throw "Change manifest has no creation time" }
+    $createdAt = [DateTimeOffset]$Manifest.CreatedAt
+    $unrestoredCount = @(Get-OptimizationManifestRestoreEntries -Manifest $Manifest).Count
 
     $state = if ([string]$Manifest.Status -eq "Restored") {
         if ($unrestoredCount -eq 0) { "Restored" } else { "Inconsistent" }
@@ -404,6 +400,7 @@ function Get-OptimizationManifestRestoreState {
     return [PSCustomObject]@{
         State = $state
         UnrestoredCount = $unrestoredCount
+        CreatedAt = $createdAt.UtcDateTime
     }
 }
 
@@ -523,21 +520,21 @@ function Invoke-TrackedRestoreRecords {
     }
 }
 
-function Invoke-OptimizationManifestRestore {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string]$ChangesJsonPath,
-        [Parameter(Mandatory = $true)][scriptblock]$RegistryRestoreAction,
-        [Parameter(Mandatory = $true)][scriptblock]$ServiceRestoreAction
-    )
+function Get-OptimizationManifestRestoreEntries {
+    param([Parameter(Mandatory = $true)]$Manifest)
 
-    $data = Read-OptimizationChangeManifest -Path $ChangesJsonPath
     $entries = [System.Collections.ArrayList]::new()
     $recordIds = @{}
     $sequences = @{}
+    $countFields = @{ Registry = "RegistryChangeCount"; Service = "ServiceChangeCount"; Operation = "OperationCount" }
     $allowedStatuses = @("Pending", "Applied", "Failed", "Restored")
     foreach ($collection in @("Registry", "Service", "Operation")) {
-        foreach ($record in @(Get-OptimizationManifestRecords -Manifest $data -Collection $collection)) {
+        $records = @(Get-OptimizationManifestRecords -Manifest $Manifest -Collection $collection)
+        $declaredCount = $Manifest.PSObject.Properties[$countFields[$collection]]
+        if ($null -ne $declaredCount -and [string]$declaredCount.Value -ne [string]$records.Count) {
+            throw "Change manifest $Collection record count does not match its declared count"
+        }
+        foreach ($record in $records) {
             $recordId = [string]$record.Id
             if ([string]::IsNullOrWhiteSpace($recordId)) {
                 throw "Manifest restore cannot start because a $Collection record has no ID"
@@ -562,10 +559,26 @@ function Invoke-OptimizationManifestRestore {
             }
         }
     }
+    $declaredTotal = $Manifest.PSObject.Properties["ChangeCount"]
+    if ($null -ne $declaredTotal -and [string]$declaredTotal.Value -ne [string]$recordIds.Count) {
+        throw "Change manifest record count does not match its declared total"
+    }
+    return $entries.ToArray()
+}
 
+function Invoke-OptimizationManifestRestore {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$ChangesJsonPath,
+        [Parameter(Mandatory = $true)][scriptblock]$RegistryRestoreAction,
+        [Parameter(Mandatory = $true)][scriptblock]$ServiceRestoreAction
+    )
+
+    $data = Read-OptimizationChangeManifest -Path $ChangesJsonPath
+    $entries = @(Get-OptimizationManifestRestoreEntries -Manifest $data)
     $errors = [System.Collections.ArrayList]::new()
     $restoredCount = 0
-    $ordered = @($entries.ToArray() | Sort-Object Sequence -Descending)
+    $ordered = @($entries | Sort-Object Sequence -Descending)
     foreach ($entry in $ordered) {
         $record = $entry.Record
         $label = if ($entry.Collection -eq "Operation") {
@@ -597,6 +610,96 @@ function Invoke-OptimizationManifestRestore {
         Errors = @($errors.ToArray())
         RestoredCount = $restoredCount
         DeferredCount = $ordered.Count - $restoredCount - $errors.Count
+    }
+}
+
+function Get-OptimizerAdapterIpv4RegistryPath {
+    param([Parameter(Mandatory = $true)]$Adapter)
+
+    $interfaceGuid = [guid]$Adapter.InterfaceGuid
+    if ($interfaceGuid -eq [guid]::Empty) { throw "A valid adapter GUID is required" }
+    return "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($interfaceGuid.ToString('B'))"
+}
+
+function Get-OptimizerAdapterIpv4DnsState {
+    param([Parameter(Mandatory = $true)]$Adapter)
+
+    $path = Get-OptimizerAdapterIpv4RegistryPath -Adapter $Adapter
+    $interfaceSettings = Get-ItemProperty -LiteralPath $path -ErrorAction Stop
+    $nameServer = [string]$interfaceSettings.NameServer
+    $ipv4 = @(Get-DnsClientServerAddress -InterfaceIndex $Adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop)
+    if ($ipv4.Count -ne 1 -or $ipv4[0].InterfaceAlias -ne $Adapter.Name) {
+        throw "Could not verify the IPv4 DNS interface for $($Adapter.Name)"
+    }
+
+    $automatic = [string]::IsNullOrWhiteSpace($nameServer)
+    $addresses = if ($automatic) { $ipv4[0].ServerAddresses } else { $nameServer -split '[,;\s]+' }
+    return [PSCustomObject]@{
+        Automatic = $automatic
+        Addresses = [string[]]@($addresses | Where-Object { $_ })
+        InputObject = $ipv4[0]
+    }
+}
+
+function Restore-OptimizerAdapterIpv4Dns {
+    param([Parameter(Mandatory = $true)]$Operation)
+
+    if ($Operation.Metadata.WasAutomatic -isnot [bool]) { throw "DNS journal does not record the original DNS mode" }
+    $wasAutomatic = $Operation.Metadata.WasAutomatic
+    $savedAddresses = [string[]]@($Operation.OriginalValue | Where-Object { $_ })
+    if (-not $wasAutomatic) {
+        if ($savedAddresses.Count -eq 0) { throw "DNS journal has no original static addresses" }
+        foreach ($address in $savedAddresses) {
+            [Net.IPAddress]$parsed = $null
+            if (-not [Net.IPAddress]::TryParse($address, [ref]$parsed) -or $parsed.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) {
+                throw "DNS journal contains an invalid IPv4 address"
+            }
+        }
+    }
+
+    $guidProperty = $Operation.Metadata.PSObject.Properties["InterfaceGuid"]
+    # Older builds could record a static baseline as automatic by reading a double-braced registry path.
+    if ($null -eq $guidProperty -and $wasAutomatic) {
+        throw "Legacy DNS journal cannot verify the original DNS mode; select a verified backup or restore the adapter DNS manually"
+    }
+    $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
+    if ($null -ne $guidProperty) {
+        $interfaceGuid = [guid]$guidProperty.Value
+        if ($interfaceGuid -eq [guid]::Empty) { throw "DNS journal has an invalid adapter GUID" }
+        $matchingAdapters = @($adapters | Where-Object {
+            $candidate = [guid]::Empty
+            [guid]::TryParse([string]$_.InterfaceGuid, [ref]$candidate) -and $candidate -eq $interfaceGuid
+        })
+    } else {
+        $interfaceIndex = 0
+        $interfaceName = [string]$Operation.Metadata.InterfaceName
+        if (-not [int]::TryParse([string]$Operation.Target, [ref]$interfaceIndex) -or $interfaceIndex -le 0 -or [string]::IsNullOrWhiteSpace($interfaceName)) {
+            throw "Legacy DNS journal has no verifiable adapter identity"
+        }
+        $matchingAdapters = @($adapters | Where-Object { $_.InterfaceIndex -eq $interfaceIndex -and $_.Name -eq $interfaceName })
+    }
+    if ($matchingAdapters.Count -ne 1) { throw "Could not verify the network adapter recorded in the DNS journal" }
+    $adapter = $matchingAdapters[0]
+    $current = Get-OptimizerAdapterIpv4DnsState -Adapter $adapter
+    $addressesMatch = ($current.Addresses -join ',') -eq ($savedAddresses -join ',')
+    if ($current.Automatic -eq $wasAutomatic -and ($addressesMatch -or $wasAutomatic)) { return }
+
+    if ($null -eq $guidProperty) {
+        $appliedAutomatic = $Operation.NewValue -is [string] -and $Operation.NewValue -eq "automatic"
+        $appliedAddressesMatch = -not $appliedAutomatic -and (($current.Addresses -join ',') -eq (@($Operation.NewValue) -join ','))
+        if ($current.Automatic -ne $appliedAutomatic -or (-not $appliedAutomatic -and -not $appliedAddressesMatch)) {
+            throw "The adapter does not match the applied DNS settings in the legacy journal"
+        }
+    }
+
+    if ($wasAutomatic) {
+        Set-DnsClientServerAddress -InputObject $current.InputObject -ResetServerAddresses -ErrorAction Stop
+    } else {
+        Set-DnsClientServerAddress -InputObject $current.InputObject -ServerAddresses $savedAddresses -ErrorAction Stop
+    }
+    $updated = Get-OptimizerAdapterIpv4DnsState -Adapter $adapter
+    if ($updated.Automatic -ne $wasAutomatic -or (-not $wasAutomatic -and ($updated.Addresses -join ',') -ne ($savedAddresses -join ','))) {
+        throw "IPv4 DNS verification failed after restore for $($adapter.Name)"
     }
 }
 
@@ -689,12 +792,7 @@ function Invoke-OperationRestore {
             }
         }
         "DnsServers" {
-            $interfaceIndex = [int]$Operation.Target
-            if ([bool]$Operation.Metadata.WasAutomatic) {
-                Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ResetServerAddresses -ErrorAction Stop
-            } else {
-                Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses @($Operation.OriginalValue) -ErrorAction Stop
-            }
+            Restore-OptimizerAdapterIpv4Dns -Operation $Operation
         }
         "DefenderExclusionPath" {
             if (-not [bool]$Operation.OriginalExists) {
@@ -886,4 +984,4 @@ function Restore-OptimizationStateChanges {
     }
 }
 
-Export-ModuleMember -Function Initialize-OptimizationChangeTracker, Set-OptimizationChangeSession, Clear-OptimizationTrackedChanges, Add-OptimizationSessionError, Save-OptimizationChangeJournal, Test-OptimizationChangeJournalHealthy, Get-OptimizationChangeManifest, Add-RegistryChangeRecord, Add-ServiceChangeRecord, Register-OptimizationChange, Set-OptimizationChangeResult, Get-TrackedRegistryChanges, Get-TrackedServiceChanges, Get-TrackedOperations, Get-PagefileSettingSnapshot, Read-OptimizationChangeManifest, Get-OptimizationManifestRestoreState, Set-OptimizationManifestStatus, Set-OptimizationChangeRecordRestored, Invoke-TrackedRestoreRecords, Invoke-OptimizationManifestRestore, Wait-NetAdapterPowerManagementReady, Restore-OptimizationStateChanges
+Export-ModuleMember -Function Initialize-OptimizationChangeTracker, Set-OptimizationChangeSession, Clear-OptimizationTrackedChanges, Add-OptimizationSessionError, Save-OptimizationChangeJournal, Test-OptimizationChangeJournalHealthy, Get-OptimizationChangeManifest, Add-RegistryChangeRecord, Add-ServiceChangeRecord, Register-OptimizationChange, Set-OptimizationChangeResult, Get-TrackedRegistryChanges, Get-TrackedServiceChanges, Get-TrackedOperations, Get-PagefileSettingSnapshot, Read-OptimizationChangeManifest, Get-OptimizationManifestRestoreState, Set-OptimizationManifestStatus, Set-OptimizationChangeRecordRestored, Invoke-TrackedRestoreRecords, Invoke-OptimizationManifestRestore, Get-OptimizerAdapterIpv4RegistryPath, Get-OptimizerAdapterIpv4DnsState, Wait-NetAdapterPowerManagementReady, Restore-OptimizationStateChanges

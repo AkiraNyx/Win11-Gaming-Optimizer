@@ -7,9 +7,19 @@ export interface QuickOptimizationResult {
   coverage?: { scanned: number; protected: number; eligible: number };
   adjustments: Array<{ name: string; pid: number; cpu: boolean; memory: boolean }>;
   durationSeconds: number;
+  operationId?: string;
 }
 
-export type QuickOptimizationState = QuickOptimizationResult | "pending" | "operation-busy" | "request-error" | null;
+export interface QuickOptimizationRestoreStatus {
+  outcome: "restoring" | "restored" | "restore-failed";
+  remaining: Array<{ name: string; pid: number }>;
+}
+
+export type QuickOptimizationRestoration = QuickOptimizationRestoreStatus | { outcome: "unknown"; remaining: [] };
+
+export type QuickOptimizationState =
+  | (QuickOptimizationResult & { restoration?: QuickOptimizationRestoration })
+  | "pending" | "operation-busy" | "request-error" | null;
 
 export interface PerformanceSnapshot {
   timestamp: string;

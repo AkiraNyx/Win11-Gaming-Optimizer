@@ -7,14 +7,22 @@ function Assert-That([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
-$before = @{ CpuTotal = 100; CpuIdle = 10; MemoryTotal = 16GB; MemoryAvailable = 2GB }
-$after = @{ CpuTotal = 200; CpuIdle = 25; MemoryTotal = 16GB; MemoryAvailable = 1GB }
+$before = @{ UsesProcessorGroups = $false; CpuTotal = 100; CpuIdle = 10; MemoryTotal = 16GB; MemoryAvailable = 2GB }
+$after = @{ UsesProcessorGroups = $false; CpuTotal = 200; CpuIdle = 25; MemoryTotal = 16GB; MemoryAvailable = 1GB }
 $pressure = Get-QuickOptimizationPressure $before $after
 Assert-That ($pressure.cpuPercent -eq 85 -and $pressure.cpuPressure -and $pressure.memoryPressure) 'High CPU and sustained low available memory should trigger independently'
 $before.MemoryAvailable = 4GB
 Assert-That (!(Get-QuickOptimizationPressure $before $after).memoryPressure) 'One brief low memory reading should not trigger scheduling'
-$unavailable = Get-QuickOptimizationPressure @{ CpuTotal = 0; CpuIdle = 0; MemoryTotal = 0 } @{ CpuTotal = 0; CpuIdle = 0; MemoryTotal = 0 }
+$missingLoad = @{ UsesProcessorGroups = $false; CpuTotal = 0; CpuIdle = 0; MemoryTotal = 0 }
+$unavailable = Get-QuickOptimizationPressure $missingLoad $missingLoad
 Assert-That ($null -eq $unavailable.cpuPercent -and $null -eq $unavailable.availableMB -and !$unavailable.memoryPressure -and !$unavailable.cpuPressure) 'Missing readings should not be treated as pressure'
+$grouped = $after.Clone()
+$grouped.UsesProcessorGroups = $true
+$grouped.CpuPercent = 42
+$groupPressure = Get-QuickOptimizationPressure $before $grouped
+Assert-That ($groupPressure.cpuPercent -eq 42 -and !$groupPressure.cpuPressure) 'Multi-group pressure must use the combined sample even when the primary group is busy'
+$grouped.CpuPercent = $null
+Assert-That ($null -eq (Get-QuickOptimizationPressure $before $grouped).cpuPercent) 'A missing combined sample must not fall back to the primary group'
 
 function New-ProcessSample([int]$Id, [string]$ImagePath, [int]$ParentId = 0, [string]$Protection, [double]$Cpu = 0.5, [long]$WorkingSet = 300MB, [int]$SessionId = 1) {
     @{
@@ -62,6 +70,30 @@ Assert-That (($plan.Entries.Process.Id -join ',') -eq '10,26,27,28') 'An arbitra
 Assert-That ($plan.Entries[0].Cpu -and $plan.Entries[0].Memory -and $plan.Entries[1].Cpu -and !$plan.Entries[1].Memory -and !$plan.Entries[2].Cpu -and $plan.Entries[2].Memory) 'CPU and memory thresholds should select their actions independently'
 Assert-That ($plan.Coverage.scanned -eq 24 -and $plan.Coverage.protected -eq 19 -and $plan.Coverage.eligible -eq 4) 'Coverage should distinguish protected, eligible, and inactive processes'
 
+$activeHost = New-ProcessSample 51 (Join-Path $windowsRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+$buildChild = New-ProcessSample 52 'D:\Tools\Compiler.exe' 51
+$activityGroup = Get-QuickOptimizationProtection @($activeHost, $buildChild) @(51) @()
+Assert-That ($activityGroup[51] -eq 'system' -and $activityGroup[52] -eq 'active-app') 'An active protected host must still protect its own workload'
+
+$gateDirectory = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'win11opt-gate-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($gateDirectory)
+try {
+    $cancelled = Join-Path $gateDirectory 'cancelled'
+    $apply = Join-Path $gateDirectory 'applied'
+    $gate = [IO.File]::Open("$cancelled.gate", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        Assert-That (!(Enter-QuickOptimizationGate $cancelled) -and ![IO.File]::Exists("$cancelled.active")) 'A cancellation claim must exclude an active marker even before the claim can be read'
+    } finally { $gate.Dispose() }
+    Assert-That (Enter-QuickOptimizationGate $apply) 'The first adjustment must be able to win an unclaimed gate'
+    Assert-That ([IO.File]::ReadAllText("$apply.gate") -ceq 'apply' -and [IO.File]::ReadAllText("$apply.active") -ceq 'apply') 'The apply claim and active marker must be published before the first mutation'
+    Assert-That (!(Enter-QuickOptimizationGate $apply)) 'A claimed gate may not be reused'
+} finally {
+    foreach ($filename in @('cancelled.gate', 'cancelled.active', 'cancelled.active.tmp', 'applied.gate', 'applied.active', 'applied.active.tmp')) {
+        [IO.File]::Delete((Join-Path $gateDirectory $filename))
+    }
+    [IO.Directory]::Delete($gateDirectory)
+}
+
 Initialize-QuickOptimizationNative
 $self = [Diagnostics.Process]::GetCurrentProcess()
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -94,6 +126,13 @@ try {
     Assert-That ($null -eq [Win11Optimizer.QuickNative+Target]::Open($self.Id, ($self.StartTime.ToFileTimeUtc() - 1), $sid)) 'A stale process identity must be rejected'
     $originalMemory = $target.ReadThreadMemoryPriority($threadId)
     $originalCpuManaged = $target.IsCpuSystemManaged()
+    if ($originalCpuManaged -or $originalMemory -eq 5) {
+        $cancelledBeforeWrite = $false
+        try {
+            $target.Apply($true, [int[]]@($threadId), [Action]{ throw 'fixture denied before mutation' })
+        } catch { $cancelledBeforeWrite = $_.Exception.Message -like '*fixture denied before mutation*' }
+        Assert-That ($cancelledBeforeWrite -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Without an apply gate the native callback must reject before changing the test process'
+    }
     $baselineChild = Get-NewChildSchedulingBaseline
     $target.Apply($true, [int[]]@($threadId))
     $expectedMemory = if ($target.MemoryApplied) { 4 } else { $originalMemory }

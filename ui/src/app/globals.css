@@ -1,6 +1,5 @@
 @layer theme, base, arinox, components, utilities;
 @import "tailwindcss";
-@import "tw-animate-css";
 @import "../styles/titlebar.css";
 
 @custom-variant dark (&:is(.dark *));

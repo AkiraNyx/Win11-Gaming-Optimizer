@@ -30,6 +30,7 @@ interface PerformanceDashboardProps {
   mutationDisabledReason: string;
   onQuickOptimize: () => void;
   quickOptimizeBusy: boolean;
+  quickOptimizePending: boolean;
   onResourceAction: (action: ResourceAction["id"]) => Promise<boolean>;
 }
 
@@ -72,13 +73,13 @@ function MetricCard({ icon: Icon, label, value, detail, warning }: {
   );
 }
 
-export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason, onQuickOptimize, quickOptimizeBusy, onResourceAction }: PerformanceDashboardProps) {
+export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason, onQuickOptimize, quickOptimizeBusy, quickOptimizePending, onResourceAction }: PerformanceDashboardProps) {
   const { snapshot, loading, refreshing, error, refresh } = usePerformanceMonitor();
   const [activeAction, setActiveAction] = useState<ResourceAction["id"] | null>(null);
   const [actionMessage, setActionMessage] = useState<{ text: string; failed: boolean } | null>(null);
 
   const runResourceAction = async (action: ResourceAction) => {
-    if (activeAction || mutationsDisabled || quickOptimizeBusy) return;
+    if (activeAction || mutationsDisabled || quickOptimizePending) return;
     setActiveAction(action.id);
     setActionMessage(null);
     try {
@@ -169,7 +170,7 @@ export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason
                     size="sm"
                     onClick={() => void runResourceAction(action)}
                     disabled={mutationsDisabled}
-                    aria-disabled={mutationsDisabled || activeAction !== null || quickOptimizeBusy}
+                    aria-disabled={mutationsDisabled || activeAction !== null || quickOptimizePending}
                     aria-busy={activeAction === action.id}
                     aria-label={`停止 ${action.name}`}
                     aria-describedby={`optimizer-resource-${action.id}`}

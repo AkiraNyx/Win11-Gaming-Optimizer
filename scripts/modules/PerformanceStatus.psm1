@@ -164,6 +164,10 @@ function Get-PerformanceCounters {
     return $script:counterQuery.Read()
 }
 
+function Get-PerformanceCpuPercent {
+    return (Get-PerformanceCounters).CpuPercent
+}
+
 $ExecutionContext.SessionState.Module.OnRemove = {
     if ($null -ne $script:counterQuery) { $script:counterQuery.Dispose() }
 }
@@ -296,4 +300,4 @@ function Get-PerformanceSnapshot {
     }
 }
 
-Export-ModuleMember -Function Get-PerformanceSnapshot
+Export-ModuleMember -Function Get-PerformanceSnapshot, Get-PerformanceCpuPercent

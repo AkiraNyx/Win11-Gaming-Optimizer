@@ -28,7 +28,6 @@ const SYSTEM_ROOT = resolveTrustedSystemRoot();
 const SYSTEM32_DIR = path.join(SYSTEM_ROOT, "System32");
 const WINDOWS_POWERSHELL_DIR = path.join(SYSTEM32_DIR, "WindowsPowerShell", "v1.0");
 const POWERSHELL_EXE = path.join(WINDOWS_POWERSHELL_DIR, "powershell.exe");
-const ICACLS_EXE = path.join(SYSTEM32_DIR, "icacls.exe");
 const TASKKILL_EXE = path.join(SYSTEM32_DIR, "taskkill.exe");
 const SHUTDOWN_EXE = path.join(SYSTEM32_DIR, "shutdown.exe");
 const WSL_EXE = path.join(SYSTEM32_DIR, "wsl.exe");
@@ -52,6 +51,7 @@ const CHANGES_FILE_PATTERN = /^changes_\d{8}_\d{6}(?:_[0-9a-f]{8})?\.json$/i;
 let CONFIG_DIR = path.join(PROJECT_ROOT, "config", "output");
 let SCRIPTS_DIR = path.join(PROJECT_ROOT, "scripts");
 let runtimeInitialization = null;
+let runtimeOptions;
 let runtimeState = {
   state: "initializing",
   administrator: false,
@@ -63,6 +63,7 @@ let runtimeState = {
 
 let activeOperation = null;
 let quickOptimizationWorker = null;
+let latestQuickRestoration = null;
 let execState = { operationId: null, operation: null, running: false, phase: "", progress: 0, message: "", log: [], result: null };
 let cleanupFailure = null;
 const inFlightTasks = new Map();
@@ -148,54 +149,64 @@ async function assertCanonicalFileSystemEntry(entryPath) {
   return stats;
 }
 
-async function assertNoReparsePoints(directory) {
-  const pending = [path.resolve(directory)];
-  while (pending.length) {
-    const current = pending.pop();
-    const stats = await assertCanonicalFileSystemEntry(current);
-    if (stats.isDirectory()) {
-      for (const name of await fs.promises.readdir(current)) pending.push(path.join(current, name));
-    } else if (!stats.isFile()) {
-      throw new Error(`Special filesystem entries are not allowed: ${current}`);
-    }
-  }
+function buildSecureDirectoryCommand(directory, sealedRoot) {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+    `$root = ${quotePowerShell(directory)}`,
+    `$sealedRoot = ${sealedRoot ? "$true" : "$false"}`,
+    "$trusted = @('S-1-5-18', 'S-1-5-32-544')",
+    "$ownerRights = 'S-1-3-4'",
+    "$security = [Security.AccessControl.DirectorySecurity]::new()",
+    // Set the restrictive descriptor at creation and never repair an existing directory into trust.
+    "$security.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;S-1-3-4)')",
+    "if (-not [IO.Directory]::Exists($root)) { [void][IO.Directory]::CreateDirectory($root, $security) }",
+    "$pending = [Collections.Generic.Stack[IO.FileSystemInfo]]::new()",
+    "$pending.Push([IO.DirectoryInfo]::new($root))",
+    "while ($pending.Count -gt 0) {",
+    "  $item = $pending.Pop()",
+    "  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ('Reparse point in protected storage: ' + $item.FullName) }",
+    "  $acl = $item.GetAccessControl([Security.AccessControl.AccessControlSections]'Owner,Access')",
+    "  $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value",
+    "  if ($sealedRoot -and $item.FullName -eq $root -and ($trusted -notcontains $owner -or -not $acl.AreAccessRulesProtected)) {",
+    "    throw 'Protected storage requires an administrator-owned, inheritance-protected root.'",
+    "  }",
+    "  $effective = @{}",
+    "  $inheritable = @{}",
+    "  foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {",
+    "    $sid = $rule.IdentityReference.Value",
+    "    $mask = [int]$rule.FileSystemRights",
+    "    if ($rule.AccessControlType -ne 'Allow' -or ($trusted -notcontains $sid -and ($sid -ne $ownerRights -or $mask -ne 131072))) {",
+    "      throw ('Untrusted access rule in protected storage: ' + $item.FullName)",
+    "    }",
+    "    if (-not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {",
+    "      $effective[$sid] = [int]$effective[$sid] -bor $mask",
+    "      if ([int]$rule.InheritanceFlags -eq 3 -and [int]$rule.PropagationFlags -eq 0) {",
+    "        $inheritable[$sid] = [int]$inheritable[$sid] -bor $mask",
+    "      }",
+    "    }",
+    "  }",
+    // The Owner Rights ACE removes the owner's implicit right to change the DACL.
+    "  if ($effective[$ownerRights] -ne 131072 -or $effective[$trusted[0]] -ne 2032127 -or $effective[$trusted[1]] -ne 2032127) {",
+    "    throw ('Missing protected storage permissions: ' + $item.FullName)",
+    "  }",
+    "  if ($item -is [IO.DirectoryInfo]) {",
+    "    if ($inheritable[$ownerRights] -ne 131072 -or $inheritable[$trusted[0]] -ne 2032127 -or $inheritable[$trusted[1]] -ne 2032127) {",
+    "      throw ('Missing permissions for new children: ' + $item.FullName)",
+    "    }",
+    "    foreach ($child in $item.EnumerateFileSystemInfos()) { $pending.Push($child) }",
+    "  }",
+    "}",
+  ].join("\n");
 }
 
-async function ensureSecureRuntimeDirectory(directory, administrator) {
+async function ensureSecureRuntimeDirectory(directory, administrator, sealedRoot = false) {
   if (!administrator) throw new Error("Secure runtime initialization requires administrator privileges");
-  await fs.promises.mkdir(directory, { recursive: true });
-
+  await assertCanonicalFileSystemEntry(path.dirname(directory));
+  const result = await runPowerShell(buildSecureDirectoryCommand(directory, sealedRoot), 30_000);
+  if (result.code !== 0) throw new Error(`Unable to verify protected runtime storage: ${String(result.stderr || result.stdout).trim()}`);
   const stats = await assertCanonicalFileSystemEntry(directory);
   if (!stats.isDirectory()) throw new Error("Secure runtime path must be a directory");
-  await assertNoReparsePoints(directory);
-
-  const applyAcl = async (args) => {
-    const result = await runNative(ICACLS_EXE, args, 30_000);
-    if (result.code !== 0) {
-      throw new Error(`Unable to secure runtime directory: ${String(result.stderr || result.stdout || "icacls failed").trim()}`);
-    }
-  };
-
-  for (const args of [
-    [directory, "/setowner", "*S-1-5-32-544", "/Q", "/L"],
-    [directory, "/reset", "/Q", "/L"],
-    [directory, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/Q", "/L"],
-  ]) {
-    await applyAcl(args);
-  }
-
-  await assertNoReparsePoints(directory);
-  if ((await fs.promises.readdir(directory)).length > 0) {
-    const contents = path.join(directory, "*");
-    for (const args of [
-      [contents, "/setowner", "*S-1-5-32-544", "/T", "/Q", "/L"],
-      [contents, "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "/T", "/Q", "/L"],
-      [contents, "/reset", "/T", "/Q", "/L"],
-    ]) {
-      await applyAcl(args);
-    }
-  }
-  await assertNoReparsePoints(directory);
 }
 
 async function inspectScriptBundle(directory, includeContents = false, trustedEmbeddedAssets = false) {
@@ -726,6 +737,7 @@ function getRuntimePayload() {
 
 function initializeRuntime(options = {}) {
   if (runtimeInitialization) return runtimeInitialization;
+  runtimeOptions = options;
 
   runtimeInitialization = (async () => {
     if (ELECTRON_PACKAGED_REQUESTED && !ELECTRON_RESOURCES_DIR) {
@@ -753,8 +765,8 @@ function initializeRuntime(options = {}) {
       if (!path.isAbsolute(detected.commonApplicationData || "")) {
         throw new Error("Unable to resolve the common application data directory");
       }
-      CONFIG_DIR = path.resolve(detected.commonApplicationData, "Win11Optimizer");
-      await ensureSecureRuntimeDirectory(CONFIG_DIR, detected.administrator === true);
+      CONFIG_DIR = path.resolve(detected.commonApplicationData, "Win11Optimizer-Protected");
+      await ensureSecureRuntimeDirectory(CONFIG_DIR, detected.administrator === true, true);
       SCRIPTS_DIR = await extractPackagedScripts(
         path.join(ELECTRON_RESOURCES_DIR, "scripts"),
         path.join(CONFIG_DIR, "runtime"),
@@ -785,6 +797,19 @@ function initializeRuntime(options = {}) {
   });
 
   return runtimeInitialization;
+}
+
+async function retryRuntimeInitialization() {
+  if (runtimeState.state === "error") {
+    runtimeInitialization = null;
+    runtimeState = { ...runtimeState, state: "initializing", secureRuntime: false, error: null };
+  }
+  try {
+    await initializeRuntime(runtimeOptions);
+  } catch {
+    // Return the current failure through the same runtime payload as the GET endpoint.
+  }
+  return getRuntimePayload();
 }
 
 async function awaitRuntimeReady() {
@@ -818,6 +843,22 @@ const QUICK_OPTIMIZE_MESSAGES = new Map([
   ["sample-unavailable", "CPU and memory load could not be sampled"],
   ["failed", "Quick optimization failed"],
 ]);
+
+const STOP_MEM_REDUCT_COMMAND = [
+  "$ErrorActionPreference = 'Stop'",
+  "try {",
+  "  $session = (Get-Process -Id $PID).SessionId",
+  "  $processes = @(Get-Process -Name 'MemReduct' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)",
+  "  foreach ($process in $processes) {",
+  "    if (!$process.HasExited) {",
+  "      try { Stop-Process -InputObject $process -Force -ErrorAction Stop } catch { if (!$process.HasExited) { throw } }",
+  "    }",
+  "    if (!$process.WaitForExit(5000)) { throw 'Timed out waiting for Mem Reduct to stop.' }",
+  "  }",
+  "  if (@(Get-Process -Name 'MemReduct' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session).Count) { throw 'Mem Reduct is still running.' }",
+  "  [Console]::Out.WriteLine('Mem Reduct stopped'); exit 0",
+  "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
+].join("\n");
 
 async function readQuickWorkerFile(filename, limit) {
   const file = await fs.promises.open(filename, "r").catch((error) => {
@@ -883,6 +924,27 @@ async function readQuickOptimizationResult(child, reportPath, timeoutMs = QUICK_
   }
 }
 
+async function cancelQuickOptimizationBeforeApply(reportPath) {
+  try {
+    await fs.promises.writeFile(`${reportPath}.gate`, "cancel", { encoding: "ascii", flag: "wx" });
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+async function readQuickRestorationStatus(reportPath) {
+  const contents = await readQuickWorkerFile(`${reportPath}.restore`, MAX_QUICK_OPTIMIZE_REPORT_BYTES + 1);
+  if (!contents || contents.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) throw new Error("Missing or oversized quick restoration report");
+  const result = JSON.parse(contents.toString("utf8"));
+  if (!(["restored", "restore-failed"].includes(result?.outcome)) || !Array.isArray(result.remaining)
+    || (result.outcome === "restored" && result.remaining.length !== 0)
+    || !result.remaining.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
+      && Number.isSafeInteger(entry.pid) && entry.pid > 0)) throw new Error("Invalid quick restoration report");
+  return result;
+}
+
 function spawnQuickOptimizationWorker(script, reportPath) {
   const command = [
     "$ErrorActionPreference = 'Stop';",
@@ -908,9 +970,11 @@ async function runQuickOptimization(operation) {
   const reportPath = path.join(CONFIG_DIR, `quick-optimization-${operation.id}.json`);
   const diagnosticPath = `${reportPath}.log`;
   const child = spawnQuickOptimizationWorker(script, reportPath);
-  const worker = { reported: false };
+  const worker = { reported: false, operationId: operation.id, restoration: null, adjustments: [] };
   quickOptimizationWorker = worker;
+  latestQuickRestoration = worker;
   const closed = new Promise((resolve) => child.once("close", resolve));
+  let keepCancellationGate = false;
   let diagnosticOffset = 0;
   const recordDiagnostics = async () => {
     try {
@@ -925,20 +989,60 @@ async function runQuickOptimization(operation) {
       console.error("[quick-optimize diagnostics]", error);
     }
   };
-  const report = readQuickOptimizationResult(child, reportPath).finally(recordDiagnostics);
+  const trackRestoration = (result) => {
+    worker.restoration = { outcome: "restoring", remaining: [] };
+    worker.adjustments = result.adjustments;
+    return { ...result, operationId: operation.id };
+  };
+  const report = (async () => {
+    try {
+      const result = await readQuickOptimizationResult(child, reportPath);
+      if (result.outcome === "applied") {
+        worker.reported = true;
+        return trackRestoration(result);
+      }
+      if (result.outcome === "failed" && await pathExists(`${reportPath}.active`)) return trackRestoration(result);
+      worker.reported = true;
+      return result;
+    } catch (error) {
+      appendLog(`[ERR] ${error.message}`);
+      let cancelled = false;
+      try {
+        cancelled = await cancelQuickOptimizationBeforeApply(reportPath);
+      } catch (gateError) {
+        appendLog(`[ERR] Unable to confirm quick optimization cancellation: ${gateError.message}`);
+      }
+      if (cancelled) {
+        // The launcher may exit before a delayed PowerShell worker. Keep the cancellation decision.
+        keepCancellationGate = true;
+        worker.reported = true;
+        await terminateProcessTree(child).catch((cleanupError) => appendLog(`[ERR] ${cleanupError.message}`));
+        throw error;
+      }
+      return trackRestoration({ outcome: "failed", cpuPercent: null, availableMB: null, cpuPressure: false,
+        memoryPressure: false, adjustments: [], durationSeconds: 0 });
+    }
+  })().finally(recordDiagnostics);
   void Promise.allSettled([report, closed]).then(async () => {
     try {
       await recordDiagnostics();
-      await Promise.allSettled([reportPath, `${reportPath}.tmp`, diagnosticPath].map((file) => fs.promises.unlink(file)));
+      if (worker.restoration) {
+        try {
+          worker.restoration = await readQuickRestorationStatus(reportPath);
+        } catch (error) {
+          if (execState.operationId === operation.id) appendLog(`[ERR] ${error.message}`);
+          worker.restoration = { outcome: "restore-failed", remaining: worker.adjustments.map(({ name, pid }) => ({ name, pid })) };
+        }
+      }
+      await Promise.allSettled(["", ".tmp", ".log", ".gate", ".active", ".active.tmp", ".restore", ".restore.tmp"]
+        .filter((suffix) => suffix !== ".gate" || !keepCancellationGate)
+        .map((suffix) => fs.promises.unlink(reportPath + suffix)));
     } finally {
       if (quickOptimizationWorker === worker) quickOptimizationWorker = null;
     }
   });
   child.unref();
-
-  const result = await report;
-  worker.reported = true;
-  return result;
+  return report;
 }
 
 function spawnPerformanceWorker() {
@@ -1059,51 +1163,74 @@ function resolveChangesFile(fileName) {
   return resolved;
 }
 
-function getManifestRecords(manifest, collection) {
-  if (collection === "Registry") {
-    if (Array.isArray(manifest.RegistryChanges)) return manifest.RegistryChanges;
-    return Array.isArray(manifest.Changes) ? manifest.Changes : [];
+const RESTORE_SESSION_STATES = new Set(["initializing", "ready", "applying", "completed", "partiallyfailed", "backupfailed", "restorefailed", "restored"]);
+const RESTORE_RECORD_STATES = new Set(["pending", "applied", "failed", "restored"]);
+
+function hasUnrestoredManifestRecords(manifest) {
+  const schemaVersion = Number(manifest?.SchemaVersion);
+  const sessionState = String(manifest?.Status).toLowerCase();
+  if (String(manifest?.Tool).toLowerCase() !== "win11optimizer" || !Number.isInteger(schemaVersion) || schemaVersion < 2
+    || !manifest.SessionId || !RESTORE_SESSION_STATES.has(sessionState)
+    || typeof manifest.CreatedAt !== "string" || !Number.isFinite(Date.parse(manifest.CreatedAt))) {
+    throw new Error("Invalid change manifest metadata");
   }
-  if (collection === "Service") return Array.isArray(manifest.ServiceChanges) ? manifest.ServiceChanges : [];
-  return Array.isArray(manifest.Operations) ? manifest.Operations : [];
+
+  const ids = new Set();
+  const sequences = new Set();
+  let unrestored = false;
+  const registryKey = Object.hasOwn(manifest, "RegistryChanges") ? "RegistryChanges" : "Changes";
+  for (const [key, countKey] of [[registryKey, "RegistryChangeCount"], ["ServiceChanges", "ServiceChangeCount"], ["Operations", "OperationCount"]]) {
+    const records = Object.hasOwn(manifest, key) ? manifest[key] : [];
+    if (!Array.isArray(records) || (Object.hasOwn(manifest, countKey) && String(manifest[countKey]) !== String(records.length))) {
+      throw new Error("Invalid change manifest collection");
+    }
+    for (const record of records) {
+      const id = String(record?.Id ?? "").toLowerCase();
+      const rawSequence = String(record?.Sequence ?? "").trim();
+      const sequence = Number(rawSequence);
+      const state = String(record?.Status).toLowerCase();
+      if (!id.trim() || ids.has(id) || !/^\+?\d+$/.test(rawSequence) || sequence < 1 || sequence > 0x7fffffff
+        || sequences.has(sequence) || !RESTORE_RECORD_STATES.has(state)) throw new Error("Invalid change manifest record");
+      ids.add(id);
+      sequences.add(sequence);
+      if (state !== "restored") unrestored = true;
+    }
+  }
+  if ((Object.hasOwn(manifest, "ChangeCount") && String(manifest.ChangeCount) !== String(ids.size))
+    || (sessionState === "restored" && unrestored)) throw new Error("Inconsistent change manifest");
+  return unrestored;
 }
 
 function getRestoreAvailability(dataDirectory = CONFIG_DIR) {
   if (!fs.existsSync(dataDirectory)) return { available: false };
 
   const entries = fs.readdirSync(dataDirectory, { withFileTypes: true });
-  const restorableChanges = [];
+  let available = false;
   let invalidCount = 0;
   for (const entry of entries) {
     if (!entry.isFile() || !CHANGES_FILE_PATTERN.test(entry.name)) continue;
     try {
       const manifest = JSON.parse(fs.readFileSync(path.join(dataDirectory, entry.name), "utf8"));
-      const schemaVersion = Number(manifest.SchemaVersion);
-      if (manifest.Tool !== "Win11Optimizer" || !Number.isFinite(schemaVersion) || schemaVersion < 2 || !manifest.SessionId) {
-        throw new Error(`Unsupported or untrusted change manifest: ${entry.name}`);
-      }
-
-      const unrestoredCount = ["Registry", "Service", "Operation"]
-        .flatMap((collection) => getManifestRecords(manifest, collection))
-        .filter((record) => String(record?.Status) !== "Restored")
-        .length;
-      if (String(manifest.Status) === "Restored") {
-        if (unrestoredCount > 0) throw new Error(`Inconsistent change manifest: ${entry.name}`);
-        continue;
-      }
-      if (unrestoredCount === 0) continue;
-
-      const createdAt = Date.parse(manifest.CreatedAt);
-      if (Number.isNaN(createdAt)) throw new Error(`Invalid change manifest creation time: ${entry.name}`);
-      restorableChanges.push(createdAt);
+      if (hasUnrestoredManifestRecords(manifest)) available = true;
     } catch {
       invalidCount++;
     }
   }
 
-  const result = { available: restorableChanges.length > 0 };
-  if (invalidCount > 0) result.invalidCount = invalidCount;
-  return result;
+  if (invalidCount > 0) return { available: false, invalidCount, code: "INVALID_RESTORE_HISTORY" };
+  return { available };
+}
+
+function respondUnavailableRestore(res, { allowEmpty = false } = {}) {
+  const availability = getRestoreAvailability();
+  const invalid = availability.code === "INVALID_RESTORE_HISTORY";
+  if (availability.available || (allowEmpty && !invalid)) return false;
+  json(res, 409, {
+    success: false,
+    code: invalid ? availability.code : "NO_RESTORE_RECORD",
+    error: invalid ? "Optimization history could not be verified" : "No restorable optimization record was found",
+  });
+  return true;
 }
 
 async function handleAPI(req, res, url, monitor) {
@@ -1126,6 +1253,12 @@ async function handleAPI(req, res, url, monitor) {
 
   if (url.pathname === "/api/runtime" && req.method === "GET") {
     json(res, 200, getRuntimePayload());
+    return;
+  }
+  if (url.pathname === "/api/runtime/retry" && req.method === "POST") {
+    if (url.search || Object.keys(await parseBody(req)).length) throw new HttpError(400, "Runtime retry does not accept parameters");
+    res.setHeader("Cache-Control", "no-store");
+    json(res, 200, await retryRuntimeInitialization());
     return;
   }
 
@@ -1205,6 +1338,16 @@ async function handleAPI(req, res, url, monitor) {
     return;
   }
 
+  const quickStatus = url.pathname.match(/^\/api\/quick-optimize\/([0-9a-f-]+)$/i);
+  if (quickStatus && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
+    if (latestQuickRestoration?.operationId !== quickStatus[1] || !latestQuickRestoration.restoration) {
+      throw new HttpError(404, "Quick optimization restoration status is unavailable");
+    }
+    json(res, 200, latestQuickRestoration.restoration);
+    return;
+  }
+
   if (url.pathname === "/api/resource-action" && req.method === "POST") {
     const body = await parseBody(req);
     if (!new Set(["wslShutdown", "memReductStop"]).has(body.action)) throw new HttpError(400, "Unsupported resource action");
@@ -1215,7 +1358,7 @@ async function handleAPI(req, res, url, monitor) {
     try {
       const result = body.action === "wslShutdown"
         ? await runNative(WSL_EXE, ["--shutdown"], 30_000)
-        : await runPowerShell("$processes = @(Get-Process -Name 'MemReduct' -ErrorAction SilentlyContinue); if ($processes.Count -eq 0) { [Console]::Out.WriteLine('Mem Reduct is not running'); exit 0 }; $processes | Stop-Process -Force; [Console]::Out.WriteLine('Mem Reduct stopped'); exit 0", 30_000);
+        : await runPowerShell(STOP_MEM_REDUCT_COMMAND, 30_000);
       appendLog(...result.stdout.split(/\r?\n/).filter(Boolean));
       if (result.stderr) appendLog(...result.stderr.split(/\r?\n/).filter(Boolean).map((line) => `[ERR] ${line}`));
       const successMessage = body.action === "wslShutdown" ? "WSL and Docker resources stopped" : "Mem Reduct stopped";
@@ -1335,14 +1478,13 @@ async function handleAPI(req, res, url, monitor) {
     assertMutationRuntime();
     let args;
     if (body.useSystemRestore === true) {
+      if (!body.changesFile && respondUnavailableRestore(res, { allowEmpty: true })) return;
       args = ["-UseSystemRestore"];
+      if (body.changesFile) args.push("-ChangesJsonPath", resolveChangesFile(body.changesFile));
     } else if (body.changesFile) {
       args = ["-ChangesJsonPath", resolveChangesFile(body.changesFile)];
     } else {
-      if (!getRestoreAvailability().available) {
-        json(res, 409, { success: false, code: "NO_RESTORE_RECORD", error: "No restorable optimization record was found" });
-        return;
-      }
+      if (respondUnavailableRestore(res)) return;
       args = [];
     }
     args.push("-LogDir", CONFIG_DIR);
@@ -1353,10 +1495,7 @@ async function handleAPI(req, res, url, monitor) {
 
   if (url.pathname === "/api/uninstall" && req.method === "POST") {
     await awaitRuntimeReady();
-    if (!getRestoreAvailability().available) {
-      json(res, 409, { success: false, code: "NO_RESTORE_RECORD", error: "No restorable optimization record was found" });
-      return;
-    }
+    if (respondUnavailableRestore(res)) return;
     assertMutationRuntime();
     const result = await runExclusive("uninstall", "Removing optimizer changes...", path.join(SCRIPTS_DIR, "uninstall.ps1"), ["-Confirm", "-LogDir", CONFIG_DIR]);
     json(res, result.code === 0 ? 200 : 500, { success: result.code === 0, output: result.stdout, error: result.code === 0 ? undefined : result.stderr });
@@ -1364,6 +1503,7 @@ async function handleAPI(req, res, url, monitor) {
   }
 
   if (url.pathname === "/api/snapshots" && req.method === "GET") {
+    await awaitRuntimeReady();
     const files = fs.existsSync(CONFIG_DIR)
       ? fs.readdirSync(CONFIG_DIR).filter((name) => /^pre_optimize_[\d_-]+\.json$/i.test(name))
       : [];
@@ -1386,6 +1526,7 @@ async function handleAPI(req, res, url, monitor) {
   }
 
   if (url.pathname === "/api/snapshot" && req.method === "POST") {
+    await awaitRuntimeReady();
     const snapshot = validateSnapshotBody(await parseBody(req));
     const fileName = `pre_optimize_${timestampFilePart(snapshot.timestamp)}.json`;
     writeJsonAtomic(path.join(CONFIG_DIR, fileName), snapshot);
@@ -1395,6 +1536,7 @@ async function handleAPI(req, res, url, monitor) {
 
   const deleteMatch = url.pathname.match(/^\/api\/snapshots\/([^/]+)$/);
   if (deleteMatch && req.method === "DELETE") {
+    await awaitRuntimeReady();
     let timestamp;
     try {
       timestamp = decodeURIComponent(deleteMatch[1]);
@@ -1558,7 +1700,8 @@ module.exports = {
   SYSTEM_ROOT,
   get HAS_ADMIN_PRIVILEGES() { return runtimeState.administrator; },
   HOST,
-  ICACLS_EXE,
+  buildSecureDirectoryCommand,
+  cancelQuickOptimizationBeforeApply,
   IS_PACKAGED,
   PACKAGE_VERSION,
   PORT,
@@ -1584,6 +1727,9 @@ module.exports = {
   normalizeWindowsInfo,
   getRestoreAvailability,
   readQuickOptimizationResult,
+  readQuickRestorationStatus,
+  retryRuntimeInitialization,
+  STOP_MEM_REDUCT_COMMAND,
   spawnQuickOptimizationWorker,
   resolveChangesFile,
   runPowerShell,

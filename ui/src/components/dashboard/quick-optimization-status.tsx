@@ -9,6 +9,14 @@ function statusMessage(state: QuickOptimizationState): string | null {
   if (state === "operation-busy") return "已有系统操作或临时调度正在进行，请稍后重试。";
   if (state === "request-error") return "暂时无法完成一键优化。";
 
+  if (state.restoration?.outcome === "restore-failed") return "一键优化的临时调整未能全部恢复，请查看运行日志。";
+  if (state.restoration?.outcome === "unknown") return "无法确认一键优化的恢复结果。";
+  if (state.restoration?.outcome === "restored") {
+    return state.outcome === "failed"
+      ? "一键优化未完成。已开始的临时调整均已恢复。"
+      : "一键优化的临时调整均已恢复。";
+  }
+
   switch (state.outcome) {
     case "applied":
       return `已临时调整 ${state.adjustments.length} 个后台进程。最多 ${state.durationSeconds} 秒，应用回到可见窗口时提前恢复。`;
@@ -19,19 +27,23 @@ function statusMessage(state: QuickOptimizationState): string | null {
     case "sample-unavailable":
       return "暂时无法获得有效的负载或应用活动数据，请稍后重试。";
     case "failed":
-      return "一键优化未完成。";
+      return state.operationId ? "一键优化未完成，正在等待确认临时调整已恢复。" : "一键优化未完成。";
   }
 }
 
 export function QuickOptimizationStatus({ state, onShowLog }: { state: QuickOptimizationState; onShowLog: () => void }) {
   const message = statusMessage(state);
   const result = typeof state === "object" ? state : null;
-  const showLog = state === "request-error" || result?.outcome === "failed";
-  const warning = state === "operation-busy" || result?.outcome === "sample-unavailable";
+  const remaining = result?.restoration?.remaining ?? [];
+  const failed = state === "request-error" || result?.outcome === "failed" || result?.restoration?.outcome === "restore-failed";
+  const unknown = result?.restoration?.outcome === "unknown";
+  const warning = unknown || state === "operation-busy" || result?.outcome === "sample-unavailable";
+  const showLog = failed || unknown;
   const applied = result?.outcome === "applied";
-  const variant = showLog ? "destructive" : warning ? "warning" : applied ? "success" : "default";
-  const Icon = showLog || warning ? AlertTriangle : applied ? CheckCircle2 : Zap;
-  const hasDetails = result && (result.coverage || result.adjustments.length > 0 || Number.isFinite(result.cpuPercent) || Number.isFinite(result.availableMB));
+  const variant = failed ? "destructive" : warning ? "warning" : applied ? "success" : "default";
+  const Icon = failed || warning ? AlertTriangle : applied ? CheckCircle2 : Zap;
+  const hasDetails = result && (result.coverage || result.adjustments.length > 0 || remaining.length > 0
+    || Number.isFinite(result.cpuPercent) || Number.isFinite(result.availableMB));
 
   return (
     <Alert
@@ -71,6 +83,14 @@ export function QuickOptimizationStatus({ state, onShowLog }: { state: QuickOpti
                 </div>
               )}
             </dl>
+            {remaining.length > 0 && (
+              <div>
+                <p>尚未确认恢复的进程</p>
+                <ul className="space-y-1" aria-label="尚未确认恢复的进程">
+                  {remaining.map(({ name, pid }) => <li key={pid} className="wrap-anywhere">{name}（PID {pid}）</li>)}
+                </ul>
+              </div>
+            )}
             {result.adjustments.length > 0 && (
               <ul className="space-y-1" aria-label="已调整的进程">
                 {result.adjustments.map(({ name, pid, cpu, memory }) => (

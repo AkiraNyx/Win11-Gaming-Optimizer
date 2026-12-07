@@ -19,13 +19,16 @@ $owner = $null
 $mutex = $null
 $locked = $false
 $reported = $false
+$mutationAuthorized = $false
+
+function Write-QuickReportFile([string]$Path, $Value) {
+    [IO.File]::WriteAllText("$Path.tmp", ($Value | ConvertTo-Json -Depth 4 -Compress))
+    [IO.File]::Move("$Path.tmp", $Path)
+}
 
 function Write-QuickResult {
-    $json = $result | ConvertTo-Json -Depth 4 -Compress
-    if ($ReportPath) {
-        [IO.File]::WriteAllText("$ReportPath.tmp", $json)
-        [IO.File]::Move("$ReportPath.tmp", $ReportPath)
-    } else { [Console]::Out.WriteLine($json) }
+    if ($ReportPath) { Write-QuickReportFile $ReportPath $result }
+    else { [Console]::Out.WriteLine(($result | ConvertTo-Json -Depth 4 -Compress)) }
     $script:reported = $true
 }
 
@@ -39,6 +42,46 @@ function Write-QuickDiagnostic([string]$Message) {
 
 function Get-QuickActiveProtection($Processes, $Windows, $Audio) {
     Get-QuickOptimizationProtection $Processes (@($Windows) + @($Audio)) @($OwnerProcessId, $PID)
+}
+
+function Restore-QuickTarget([int]$Index) {
+    $entry = $targets[$Index]
+    try {
+        if (!$entry.Target.Restore()) { return }
+        $entry.Target.Dispose()
+        $targets.RemoveAt($Index)
+    } catch { $entry.RestoreError = $_.Exception.Message }
+}
+
+function Restore-QuickProtectedTargets([hashtable]$Protection) {
+    for ($i = $targets.Count - 1; $i -ge 0; $i--) {
+        $entry = $targets[$i]
+        if (!$entry.Target.Alive -or $Protection.ContainsKey($entry.Id)) { $entry.RestoreRequired = $true }
+        if ($entry.RestoreRequired) { Restore-QuickTarget $i }
+    }
+}
+
+function Complete-QuickRestoration {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($targets.Count -gt 0) {
+        for ($i = $targets.Count - 1; $i -ge 0; $i--) { Restore-QuickTarget $i }
+        $remainingTime = 1000 - $deadline.ElapsedMilliseconds
+        if ($targets.Count -eq 0 -or $remainingTime -le 0) { break }
+        Start-Sleep -Milliseconds ([math]::Min(100, $remainingTime))
+    }
+    if ($targets.Count -gt 0) {
+        foreach ($entry in $targets) {
+            $detail = if ($entry.RestoreError) { ' ' + $entry.RestoreError } else { '' }
+            Write-QuickDiagnostic "Unable to restore process priority for PID $($entry.Id).$detail"
+            $entry.Target.Dispose()
+        }
+    }
+    if ($ReportPath -and $script:mutationAuthorized) {
+        Write-QuickReportFile "$ReportPath.restore" ([ordered]@{
+            outcome = if ($targets.Count -gt 0) { 'restore-failed' } else { 'restored' }
+            remaining = @($targets | ForEach-Object { [ordered]@{ name = $_.Name; pid = $_.Id } })
+        })
+    }
 }
 
 try {
@@ -58,10 +101,10 @@ try {
     try { $userSid = $identity.User.Value } finally { $identity.Dispose() }
 
     $beforeProcesses = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
-    $beforeLoad = [Win11Optimizer.QuickNative]::SampleLoad()
+    $beforeLoad = Get-QuickOptimizationLoad
     $sample = [Diagnostics.Stopwatch]::StartNew()
     Start-Sleep -Milliseconds 1200
-    $afterLoad = [Win11Optimizer.QuickNative]::SampleLoad()
+    $afterLoad = Get-QuickOptimizationLoad
     $afterProcesses = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
     $sample.Stop()
     $pressure = Get-QuickOptimizationPressure $beforeLoad $afterLoad
@@ -91,6 +134,14 @@ try {
     if ($plan.Count -eq 0) { return }
     if (![Win11Optimizer.QuickNative]::CanRestoreAfterOwnerExit()) { throw 'An independent restore worker is unavailable' }
 
+    $beforeMutation = [Action]{
+        if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
+        if (!$script:mutationAuthorized) {
+            if ($ReportPath -and !(Enter-QuickOptimizationGate $ReportPath)) { throw 'Quick optimization was cancelled before scheduling' }
+            $script:mutationAuthorized = $true
+            if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
+        }
+    }
     $lease = [Diagnostics.Stopwatch]::StartNew()
     $lastForeground = 0
     $nextProtectionAt = 0
@@ -101,15 +152,16 @@ try {
         $threads = @()
         if ($entry.Memory) { $threads = @(Get-ActiveMemoryThreads $process.Id $process.CreatedAt) }
         $foreground = [Win11Optimizer.QuickNative]::ForegroundWindowOwner()
-        if ($foreground -eq 0) { break }
+        if ($foreground -eq 0) { throw 'The active Windows desktop is unavailable' }
         if ($foreground -ne $lastForeground -or $lease.Elapsed.TotalMilliseconds -ge $nextProtectionAt) {
             if ($lease.Elapsed.TotalMilliseconds -ge $nextAudioAt) {
                 $audioOwners = Get-QuickOptimizationActiveAudioProcessIds
                 $nextAudioAt = $lease.Elapsed.TotalMilliseconds + 1500
             }
             $owners = [Win11Optimizer.QuickNative]::VisibleWindowOwners()
-            if ($null -eq $owners) { break }
+            if ($null -eq $owners) { throw 'Active windows could not be verified' }
             $protection = Get-QuickActiveProtection @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid) $owners $audioOwners
+            Restore-QuickProtectedTargets $protection
             $lastForeground = $foreground
             $nextProtectionAt = $lease.Elapsed.TotalMilliseconds + 500
         }
@@ -117,8 +169,8 @@ try {
         if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { break }
         $target = [Win11Optimizer.QuickNative+Target]::Open($process.Id, $process.CreatedAt, $userSid)
         if (!$target) { continue }
-        $targets.Add([pscustomobject]@{ Id = $process.Id; Target = $target })
-        $target.Apply($entry.Cpu, [int[]]$threads)
+        $targets.Add([pscustomobject]@{ Id = $process.Id; Name = $process.Name; Target = $target; RestoreRequired = $false; RestoreError = $null })
+        $target.Apply($entry.Cpu, [int[]]$threads, $beforeMutation)
         if ($target.CpuApplied -or $target.MemoryApplied) {
             $result.adjustments += [ordered]@{
                 name = $process.Name; pid = $process.Id; cpu = $target.CpuApplied; memory = $target.MemoryApplied
@@ -139,11 +191,15 @@ try {
     $nextLoadAt = $lease.Elapsed.TotalMilliseconds + 1500
     $reliefSamples = 0
     $lastWindows = $null
-    while ($lease.Elapsed.TotalSeconds -lt $durationSeconds -and !$owner.HasExited) {
-        Start-Sleep -Milliseconds 500
+    while ($targets.Count -gt 0 -and !$owner.HasExited) {
+        $remainingLease = $durationSeconds * 1000 - $lease.ElapsedMilliseconds
+        # Leave time to start restoring before the lease expires if a query stalls.
+        if ($remainingLease -le 1000) { break }
+        Start-Sleep -Milliseconds ([math]::Min(500, $remainingLease - 1000))
+        if ($lease.ElapsedMilliseconds -ge ($durationSeconds * 1000 - 1000) -or $owner.HasExited) { break }
         $refreshProtection = $false
         if ($lease.Elapsed.TotalMilliseconds -ge $nextLoadAt) {
-            $currentLoad = [Win11Optimizer.QuickNative]::SampleLoad()
+            $currentLoad = Get-QuickOptimizationLoad
             $currentPressure = Get-QuickOptimizationPressure $lastLoad $currentLoad
             $cpuSettled = !$pressure.cpuPressure -or ($null -ne $currentPressure.cpuPercent -and $currentPressure.cpuPercent -lt 65)
             $memoryReliefBytes = [math]::Min(4GB, $currentLoad.MemoryTotal * 0.15) + 384MB
@@ -162,15 +218,7 @@ try {
             $protection = Get-QuickActiveProtection @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid) $owners $audioOwners
             $lastWindows = $windowKey
         }
-        for ($i = $targets.Count - 1; $i -ge 0; $i--) {
-            $entry = $targets[$i]
-            if (!$entry.Target.Alive -or $protection.ContainsKey($entry.Id)) {
-                if (!$entry.Target.Restore()) { continue }
-                $entry.Target.Dispose()
-                $targets.RemoveAt($i)
-            }
-        }
-        if ($targets.Count -eq 0) { break }
+        Restore-QuickProtectedTargets $protection
     }
 } catch {
     $result.outcome = 'failed'
@@ -178,22 +226,17 @@ try {
     $result.durationSeconds = 0
     Write-QuickDiagnostic $_.Exception.Message
 } finally {
-    foreach ($entry in $targets) {
-        try {
-            if (!$entry.Target.Restore() -and !$entry.Target.Restore()) {
-                Write-QuickDiagnostic "Unable to restore process priority for PID $($entry.Id)"
+    try {
+        Complete-QuickRestoration
+    } finally {
+        if ($locked) { $mutex.ReleaseMutex() }
+        if ($mutex) { $mutex.Dispose() }
+        $ownerExited = $owner -and $owner.HasExited
+        if ($owner) { $owner.Dispose() }
+        if ($ownerExited -and $ReportPath -and $targets.Count -eq 0) {
+            foreach ($suffix in @('', '.tmp', '.log', '.gate', '.active', '.active.tmp', '.restore', '.restore.tmp')) {
+                Remove-Item -LiteralPath "$ReportPath$suffix" -ErrorAction SilentlyContinue
             }
-        } catch {
-            Write-QuickDiagnostic "Unable to restore process priority for PID $($entry.Id): $($_.Exception.Message)"
-        } finally { $entry.Target.Dispose() }
+        } elseif (!$reported) { Write-QuickResult }
     }
-    if ($locked) { $mutex.ReleaseMutex() }
-    if ($mutex) { $mutex.Dispose() }
-    $ownerExited = $owner -and $owner.HasExited
-    if ($owner) { $owner.Dispose() }
-    if ($ownerExited -and $ReportPath) {
-        foreach ($file in @($ReportPath, "$ReportPath.tmp", "$ReportPath.log")) {
-            Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
-        }
-    } elseif (!$reported) { Write-QuickResult }
 }

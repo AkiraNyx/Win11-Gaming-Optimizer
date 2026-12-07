@@ -125,23 +125,97 @@ export async function runInteractionStateChecks({ page, status, preset, finishOp
       await closeDialog(); await ready();
       await unroute(`**/api/${operation.path}`, handler);
       passed.push(`${operation.path} deferred request blocks Escape/window close and releases after refresh`);
+
+      const partiallyRestored = request => request.fulfill({ status: 500, ...json({ success: false }) });
+      await route(`**/api/${operation.path}`, partiallyRestored);
+      await page.getByRole('button', { name: operation.open, exact: true }).click();
+      const action = page.getByRole('dialog').getByRole('button', { name: operation.action, exact: true });
+      await action.click({ trial: true });
+      const refreshed = Promise.all(['/api/status/all', '/api/restore/availability'].map(path =>
+        page.waitForResponse(response => new URL(response.url()).pathname === path)));
+      await action.click();
+      await refreshed;
+      await page.getByRole('dialog').getByText(/^(恢复|撤销)失败/).waitFor();
+      await closedLock(false); await closeDialog(); await ready();
+      await unroute(`**/api/${operation.path}`, partiallyRestored);
     }
+    passed.push('partial restoration and undo refresh both system settings and journal availability');
+
+    await page.getByRole('navigation', { name: '系统优化' }).getByRole('button', { name: /^启动优化/ }).click();
+    const commandRow = page.locator('.optimizer-item').filter({ hasText: '启动处理器限制' });
+    await commandRow.getByRole('button', { name: '执行一次', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '设为待执行', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'detached' });
+    await commandRow.getByRole('button', { name: '取消待执行', exact: true }).waitFor();
+    let terminalSuccess = false, terminalId;
+    const optimized = request => {
+      terminalId = request.request().postDataJSON().operationId;
+      return request.fulfill(json({ operationId: terminalId }));
+    };
+    const terminalPath = /\/api\/status\?operationId=/;
+    const terminalStatus = request => request.fulfill(json({
+      operationId: terminalId, operation: 'optimize', running: false, progress: 95,
+      phase: terminalSuccess ? 'done' : 'error', message: 'Terminal optimizer fixture',
+      log: [], result: { exitCode: terminalSuccess ? 0 : 1 },
+    }));
+    await route('**/api/optimize', optimized);
+    await route(terminalPath, terminalStatus);
+    for (terminalSuccess of [false, true]) {
+      await page.getByRole('button', { name: '执行优化', exact: true }).click();
+      const refreshed = Promise.all(['/api/status/all', '/api/restore/availability'].map(path =>
+        page.waitForResponse(response => new URL(response.url()).pathname === path)));
+      await page.getByRole('button', { name: '开始优化', exact: true }).click();
+      await refreshed;
+      await closedLock(false);
+      await closeDialog();
+      await commandRow.getByRole('button', { name: terminalSuccess ? '执行一次' : '取消待执行', exact: true }).waitFor();
+    }
+    await unroute('**/api/optimize', optimized);
+    await unroute(terminalPath, terminalStatus);
+    passed.push('partial optimization refreshes both views and clears one-shot choices only on success');
 
     const runtime = await page.evaluate(async () => (await fetch('/api/runtime')).json());
-    const retryGate = deferred(), retryCalled = deferred(); released.push(retryGate.resolve);
-    let runtimeRequests = 0;
-    const retryRuntime = async request => {
-      if (runtimeRequests++ === 0) { await request.fulfill({ status: 500, ...json({ error: 'Isolated runtime failure' }) }); return; }
-      retryCalled.resolve(); await retryGate.promise; await request.fulfill(json(runtime));
-    };
-    await route('**/api/runtime', retryRuntime);
-    await page.reload();
-    const retry = page.getByRole('button', { name: '重新检查', exact: true });
-    await retry.waitFor(); await retry.focus(); await page.keyboard.press('Space'); await retryCalled.promise;
-    await page.getByRole('button', { name: /^(重新检查|正在重试)$/ }).waitFor({ state: 'detached' });
-    retryGate.resolve(); await ready();
-    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '当前预设：当前系统状态');
-    passed.push('removed runtime retry control returns focus to Current when ready');
+    for (const serviceReportedError of [false, true]) {
+      const retryGate = deferred(); released.push(retryGate.resolve);
+      const runtimePath = '**/api/runtime';
+      const retryPath = '**/api/runtime/retry';
+      let getRequests = 0, postRequests = 0;
+      const getRuntime = async request => {
+        assert.equal(request.request().method(), 'GET');
+        if (getRequests++ === 0) {
+          await request.fulfill(serviceReportedError
+            ? json({ ...runtime, state: 'error', mutationsEnabled: false })
+            : { status: 500, ...json({ error: 'Isolated runtime failure' }) });
+          return;
+        }
+        if (!serviceReportedError) await retryGate.promise;
+        await request.fulfill(json(runtime));
+      };
+      const postRuntime = async request => {
+        assert.equal(request.request().method(), 'POST');
+        assert.equal(request.request().postData(), null);
+        postRequests++;
+        await retryGate.promise;
+        await request.fulfill(json({ ...runtime, state: 'initializing', mutationsEnabled: false }));
+      };
+      await route(runtimePath, getRuntime);
+      await route(retryPath, postRuntime);
+      await page.reload();
+      const retry = page.getByRole('button', { name: '重新检查', exact: true });
+      await retry.waitFor();
+      assert.equal(postRequests, 0);
+      const retryRequest = page.waitForRequest(request => new URL(request.url()).pathname === (serviceReportedError ? '/api/runtime/retry' : '/api/runtime'));
+      await retry.press('Space');
+      assert.equal((await retryRequest).method(), serviceReportedError ? 'POST' : 'GET');
+      await page.getByRole('button', { name: /^(重新检查|正在重试)$/ }).waitFor({ state: 'detached' });
+      retryGate.resolve(); await ready();
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '当前预设：当前系统状态');
+      assert.equal(postRequests, serviceReportedError ? 1 : 0);
+      assert.equal(getRequests, 2);
+      await unroute(runtimePath, getRuntime);
+      await unroute(retryPath, postRuntime);
+    }
+    passed.push('runtime retries GET after network failures and POST only after an explicit service error retry');
     return { passed, loadingFrames };
   } finally {
     for (const release of released) release();

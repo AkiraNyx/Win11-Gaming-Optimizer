@@ -152,7 +152,7 @@ flowchart TD
 
 ### 数据位置
 
-打包版：`%ProgramData%\Win11Optimizer`；源码预览输出：`config\output`。请保留用于恢复的日志、备份与变更清单。
+打包版输出位于 `%ProgramData%\Win11Optimizer-Protected`，源码预览输出位于 `config\output`。请保留日志、备份与变更清单。新版只读取经过目录权限校验的恢复存储。旧版 `%ProgramData%\Win11Optimizer` 中的文件仍留在原处，旧记录需要先核验来源。
 
 <details>
 <summary>运行文件说明</summary>
@@ -216,7 +216,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\RestoreRetry.Tes
 .\Build.bat
 ```
 
-脚本校验 Schema 和预设副本，构建 UI，执行 Node/Electron 测试、ESLint 和 TypeScript 检查，再使用 Electron Builder 打包。成功后产物位于 `dist\Win11Optimizer.exe`。
+脚本校验 Schema 和预设副本，构建 UI，执行 Node/Electron 测试、ESLint 和 TypeScript 检查，再使用 Electron Builder 打包。新包通过校验后替换 `dist\Win11Optimizer.exe`，并移除同目录下本工具的旧命名 EXE。打包或校验失败时保留上一份正式产物。若旧文件仍被 Windows 占用，构建会报告清理失败。
 
 <details>
 <summary>项目结构</summary>

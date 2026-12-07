@@ -39,28 +39,35 @@ export function UninstallDialog({ open, onOpenChange, availability, disabledReas
     if (loading) return;
     setLoading(true);
     setMessage({ kind: "pending", text: "正在按记录倒序撤销全部优化…" });
+    let refreshed = true;
     try {
       const res = await apiFetch("/api/uninstall", { method: "POST" });
       const d = await res.json() as { success?: boolean; code?: string };
+      if (d.code === "INVALID_RESTORE_HISTORY") {
+        await onRefreshAvailability();
+        setMessage({ kind: "error", text: "恢复记录无法验证。请查看运行日志。" });
+        return;
+      }
       if (d.code === "NO_RESTORE_RECORD") {
         await onRefreshAvailability();
         setMessage({ kind: "warning", text: "尚无可撤销的优化记录。" });
         return;
       }
-      if (!res.ok || !d.success) throw new Error(getMutationErrorMessage(res, "撤销未完成，请查看服务日志。"));
-      let refreshed = true;
-      try {
-        refreshed = (await onComplete?.()) !== false;
-      } catch {
-        refreshed = false;
+      if (typeof d.success === "boolean") {
+        try {
+          refreshed = (await onComplete?.()) !== false;
+        } catch {
+          refreshed = false;
+        }
       }
+      if (!res.ok || !d.success) throw new Error(getMutationErrorMessage(res, "撤销未完成，请查看服务日志。"));
       setMessage(refreshed
         ? { kind: "success", text: "所有尚未撤销的优化记录均已恢复，建议重启电脑。" }
-        : { kind: "warning", text: "所有尚未撤销的优化记录均已恢复，但系统状态重新读取失败。请稍后选择“当前”重试。" });
+        : { kind: "warning", text: "所有尚未撤销的优化记录均已恢复，但系统状态或恢复记录未能重新读取。" });
     } catch (error) {
       setMessage({
         kind: "error",
-        text: `撤销失败：${error instanceof Error ? error.message : "无法连接服务"}`,
+        text: `撤销失败：${error instanceof Error ? error.message : "无法连接服务"}${refreshed ? "" : " 未能重新读取系统状态或恢复记录。"}`,
       });
     } finally {
       setLoading(false);

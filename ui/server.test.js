@@ -66,16 +66,9 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
   assert.ok(runtimeInfoStart >= 0 && runtimeInfoEnd > runtimeInfoStart);
   const runtimeInfoSource = serverSource.slice(runtimeInfoStart, runtimeInfoEnd);
   assert.match(runtimeInfoSource, /\$OutputEncoding = \[Console\]::OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\);/);
-  const rootSetOwner = serverSource.indexOf('[directory, "/setowner"');
-  const rootReset = serverSource.indexOf('[directory, "/reset"');
-  const rootInheritance = serverSource.indexOf('[directory, "/inheritance:r"');
-  assert.ok(rootSetOwner >= 0 && rootSetOwner < rootReset && rootReset < rootInheritance);
-  const contentsAclStart = serverSource.indexOf('const contents = path.join(directory, "*")');
-  const contentsAclEnd = serverSource.indexOf("assertNoReparsePoints(directory);", contentsAclStart);
-  const contentsAcl = serverSource.slice(contentsAclStart, contentsAclEnd);
-  assert.match(contentsAcl, /S-1-5-32-544:F/);
-  assert.match(contentsAcl, /"\/reset", "\/T"/);
-  assert.doesNotMatch(contentsAcl, /inheritance:r/);
+  assert.match(serverSource, /Directory\]::CreateDirectory\(\$root, \$security\)/);
+  assert.match(serverSource, /Win11Optimizer-Protected/);
+  assert.doesNotMatch(serverSource, /\/setowner|\/inheritance:r/);
   assert.doesNotMatch(serverSource, /killer\.(?:stdout|stderr)\.on/);
 
   const invalidPort = spawnSync(process.execPath, ["-e", "require('./server')"], {
@@ -92,15 +85,25 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
   assert.notEqual(invalidPort.status, 0);
   assert.match(invalidPort.stderr, /PORT must be an integer between 1 and 65535/);
 
-  process.env.PORT = "1";
-  process.env.OPTIMIZER_NO_BROWSER = "1";
-  process.env.WIN11OPT_TEST_MODE = "1";
-  process.env.SystemRoot = path.join(__dirname, "untrusted-system-root");
-  process.env.WINDIR = path.join(__dirname, "untrusted-windir");
-  process.env.SystemDrive = "Z:";
-  process.env.ProgramFiles = "Z:\\Untrusted Program Files";
-  process.env["ProgramFiles(x86)"] = "Z:\\Untrusted Program Files (x86)";
-  process.env.USERPROFILE = "Z:\\Untrusted User";
+  const testEnvironment = {
+    PORT: "1",
+    OPTIMIZER_NO_BROWSER: "1",
+    WIN11OPT_TEST_MODE: "1",
+    SystemRoot: path.join(__dirname, "untrusted-system-root"),
+    WINDIR: path.join(__dirname, "untrusted-windir"),
+    SystemDrive: "Z:",
+    ProgramFiles: "Z:\\Untrusted Program Files",
+    "ProgramFiles(x86)": "Z:\\Untrusted Program Files (x86)",
+    USERPROFILE: "Z:\\Untrusted User",
+  };
+  const originalEnvironment = Object.fromEntries(Object.keys(testEnvironment).map((key) => [key, process.env[key]]));
+  context.after(() => {
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, testEnvironment);
 
   const app = require("./server");
   const runtimeDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-runtime-"));
@@ -166,7 +169,7 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false });
     const appliedManifest = {
       ...changeManifest,
-      RegistryChanges: [{ Status: "Applied" }],
+      RegistryChanges: [{ Id: "registry-1", Sequence: 1, Status: "Applied" }],
     };
     fs.writeFileSync(changeManifestPath, JSON.stringify(appliedManifest), "utf8");
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: true });
@@ -174,12 +177,16 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: true });
     const malformedCanonicalPath = path.join(restoreAvailabilityDirectory, "changes_20260803_120001.json");
     fs.writeFileSync(malformedCanonicalPath, "not-json", "utf8");
-    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: true, invalidCount: 1 });
+    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false, invalidCount: 1, code: "INVALID_RESTORE_HISTORY" });
+    fs.writeFileSync(malformedCanonicalPath, JSON.stringify({ ...changeManifest, ServiceChanges: {} }), "utf8");
+    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false, invalidCount: 1, code: "INVALID_RESTORE_HISTORY" });
+    fs.writeFileSync(malformedCanonicalPath, JSON.stringify({ ...appliedManifest, OperationCount: 1 }), "utf8");
+    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false, invalidCount: 1, code: "INVALID_RESTORE_HISTORY" });
     fs.unlinkSync(malformedCanonicalPath);
     fs.writeFileSync(changeManifestPath, JSON.stringify({
       ...appliedManifest,
       Status: "Restored",
-      RegistryChanges: [{ Status: "Restored" }],
+      RegistryChanges: [{ Id: "registry-1", Sequence: 1, Status: "Restored" }],
     }), "utf8");
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false });
 
@@ -266,6 +273,10 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.equal(runtimeBody.state, "ready");
     assert.equal(runtimeBody.packageVersion, app.PACKAGE_VERSION);
     assert.equal(runtimeBody.windows.buildNumber, "26100");
+    assert.equal((await request(port, "/api/runtime/retry", { method: "POST" })).status, 401);
+    const retry = await request(port, "/api/runtime/retry", { method: "POST", headers: authHeaders });
+    assert.deepEqual(JSON.parse(retry.body), runtimeBody);
+    assert.equal((await request(port, "/api/quick-optimize/00000000-0000-4000-8000-000000000000", { headers: authHeaders })).status, 404);
 
     const manualPerformance = { method: "POST", headers: authHeaders };
     assert.equal((await request(port, "/api/performance/refresh", { method: "POST" })).status, 401);
@@ -599,4 +610,122 @@ test("PowerShell descendant cleanup baseline", { timeout: 25_000 }, async () => 
       }
     }
   }
+});
+
+test("protected storage refuses to adopt an existing inherited directory", async (context) => {
+  const app = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-untrusted-storage-"));
+  context.after(() => fs.rmdirSync(directory));
+  const result = await app.runPowerShell(app.buildSecureDirectoryCommand(directory, true), POWERSHELL_TEST_TIMEOUT_MS);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr || result.stdout, /Protected storage requires/);
+});
+
+test("protected storage accepts its sealed descriptor and inherited children", { timeout: 30_000 }, async (context) => {
+  const app = require("./server");
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-protected-storage-"));
+  context.after(() => fs.rmSync(fixture, { force: true, recursive: true }));
+  const owner = await app.runPowerShell("[Console]::Out.WriteLine([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)", POWERSHELL_TEST_TIMEOUT_MS);
+  const sid = owner.stdout.trim();
+  assert.match(sid, /^S-1-[0-9-]+$/);
+  // Use the fixture's owner so the same creation and validation run without elevation.
+  const directory = path.join(fixture, "protected");
+  const check = app.buildSecureDirectoryCommand(directory, true)
+    .replaceAll("S-1-5-32-544", sid).replace("O:BAG:BA", `O:${sid}`).replace(";;;BA)", `;;;${sid})`);
+  const created = await app.runPowerShell(check, POWERSHELL_TEST_TIMEOUT_MS);
+  assert.equal(created.code, 0, created.stderr);
+  const child = path.join(directory, "backup-fixture");
+  fs.mkdirSync(child);
+  fs.writeFileSync(path.join(child, "data.json"), "{}");
+  const verified = await app.runPowerShell(check, POWERSHELL_TEST_TIMEOUT_MS);
+  assert.equal(verified.code, 0, verified.stderr);
+});
+
+test("explicit runtime retry discards a rejected initialization promise", () => {
+  const result = spawnSync(process.execPath, ["-e", `
+    const assert = require('node:assert/strict');
+    const os = require('node:os');
+    const app = require('./server');
+    (async () => {
+      const options = { dataDirectory: os.tmpdir(), runtimeInfo: { operatingSystem: {} } };
+      await assert.rejects(app.initializeRuntime(options), /incomplete operating system data/);
+      assert.equal(app.getRuntimePayload().state, 'error');
+      options.runtimeInfo.operatingSystem = { Caption: 'Test Windows', Version: '10.0.26100', BuildNumber: '26100', ProductType: 1 };
+      const results = await Promise.all([app.retryRuntimeInitialization(), app.retryRuntimeInitialization()]);
+      assert.equal(results[0].state, 'ready');
+      assert.deepEqual(results[0], results[1]);
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
+
+test("quick cancellation cannot replace a worker's apply gate and restoration reports are validated", async (context) => {
+  const { cancelQuickOptimizationBeforeApply, readQuickRestorationStatus } = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick-gate-"));
+  const reportPath = path.join(directory, "report.json");
+  const gate = `${reportPath}.gate`;
+  const restoration = `${reportPath}.restore`;
+  context.after(() => {
+    fs.rmSync(gate, { force: true });
+    fs.rmSync(restoration, { force: true });
+    fs.rmdirSync(directory);
+  });
+  assert.equal(await cancelQuickOptimizationBeforeApply(reportPath), true);
+  assert.equal(fs.readFileSync(gate, "ascii"), "cancel");
+  fs.unlinkSync(gate);
+  fs.writeFileSync(gate, "apply", { flag: "wx" });
+  assert.equal(await cancelQuickOptimizationBeforeApply(reportPath), false);
+  assert.equal(fs.readFileSync(gate, "ascii"), "apply");
+  await assert.rejects(readQuickRestorationStatus(reportPath), /Missing/);
+  const result = { outcome: "restore-failed", remaining: [{ name: "test process", pid: 82 }] };
+  fs.writeFileSync(restoration, JSON.stringify(result));
+  assert.deepEqual(await readQuickRestorationStatus(reportPath), result);
+  fs.writeFileSync(restoration, JSON.stringify({ ...result, outcome: "restored" }));
+  await assert.rejects(readQuickRestorationStatus(reportPath), /Invalid/);
+});
+
+test("Mem Reduct reports a stop failure instead of returning success", async () => {
+  const app = require("./server");
+  const stub = [
+    "function Get-Process { [CmdletBinding()]param([int]$Id,[string]$Name) [PSCustomObject]@{SessionId=1;Id=123;HasExited=$false} }",
+    "function Stop-Process { [CmdletBinding()]param($InputObject,[switch]$Force) Write-Error 'fixture stop failure' }",
+  ].join("\n");
+  const result = await app.runPowerShell(`${stub}\n${app.STOP_MEM_REDUCT_COMMAND}`, POWERSHELL_TEST_TIMEOUT_MS);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /fixture stop failure/);
+  assert.doesNotMatch(result.stdout, /Mem Reduct stopped/);
+});
+
+test("portable publication validates before replacing the latest and removes only previous app variants", (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-build-publish-"));
+  const scriptDirectory = path.join(directory, "ui", "scripts");
+  const staging = path.join(directory, "build-electron");
+  const dist = path.join(directory, "dist");
+  const script = path.join(scriptDirectory, "publish-portable.mjs");
+  const source = path.join(staging, "Win11Optimizer.exe");
+  const target = path.join(dist, "Win11Optimizer.exe");
+  const older = path.join(dist, "Win11Optimizer-older.exe");
+  const records = path.join(dist, "readme.txt");
+  for (const folder of [scriptDirectory, staging, dist]) fs.mkdirSync(folder, { recursive: true });
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.copyFileSync(path.join(__dirname, "scripts", "publish-portable.mjs"), script);
+  fs.writeFileSync(target, "prior package");
+  fs.writeFileSync(older, "previous variant");
+  fs.writeFileSync(records, "keep");
+  fs.writeFileSync(source, "bad package");
+  const publish = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8", windowsHide: true });
+  assert.notEqual(publish().status, 0);
+  assert.equal(fs.readFileSync(target, "utf8"), "prior package");
+  assert.equal(fs.existsSync(older), true);
+  assert.equal(publish("--prepare").status, 0);
+  assert.equal(fs.existsSync(source), false);
+  const pe = Buffer.alloc(128);
+  pe.writeUInt16LE(0x5a4d, 0);
+  pe.writeUInt32LE(64, 0x3c);
+  pe.writeUInt32LE(0x4550, 64);
+  fs.writeFileSync(source, pe);
+  const published = publish();
+  assert.equal(published.status, 0, published.stderr);
+  assert.deepEqual(fs.readFileSync(target), pe);
+  assert.deepEqual(fs.readdirSync(dist).sort(), ["Win11Optimizer.exe", "readme.txt"].sort());
 });
