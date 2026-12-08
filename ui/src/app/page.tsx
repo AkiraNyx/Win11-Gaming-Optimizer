@@ -290,6 +290,7 @@ export default function Home() {
         if (!["restoring", "restored", "restore-failed"].includes(status?.outcome)
           || !Array.isArray(status.remaining)
           || (status.outcome === "restored" && status.remaining.length !== 0)
+          || (status.memoryRelieved !== undefined && (status.memoryRelieved !== true || status.outcome === "restoring"))
           || !status.remaining.every(entry => entry && typeof entry.name === "string" && Number.isSafeInteger(entry.pid) && entry.pid > 0)) {
           throw new Error("Invalid quick optimization restoration status");
         }

@@ -1,17 +1,29 @@
 Set-StrictMode -Version Latest
 
-function Initialize-QuickOptimizationNative {
-    if ('Win11Optimizer.QuickNative' -as [type]) { return }
-    Add-Type -ErrorAction Stop -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Security.Principal;
-using System.Text;
-using Microsoft.Win32.SafeHandles;
+$script:memoryPressurePolicy = @{
+    AvailableRatio = 0.15
+    AvailableCap = 4GB
+    RecoveryMargin = 384MB
+    CommitWarningRatio = 0.90
+    CommitWarningHeadroom = 1GB
+    CommitHighRatio = 0.95
+    CommitHighHeadroom = 512MB
+}
 
+function Initialize-QuickOptimizationNative {
+    param([string]$PerformanceSource)
+
+    if ('Win11Optimizer.QuickNative' -as [type]) { return }
+    $source = @'
 namespace Win11Optimizer {
+    using System;
+    using System.Collections.Generic;
+    using System.ComponentModel;
+    using System.Runtime.InteropServices;
+    using System.Security.Principal;
+    using System.Text;
+    using Microsoft.Win32.SafeHandles;
+
     public static class QuickNative {
         [StructLayout(LayoutKind.Sequential)]
         private struct MemoryStatus {
@@ -199,9 +211,8 @@ namespace Win11Optimizer {
 
         public sealed class LoadSample {
             public long CpuTotal, CpuIdle;
-            public ulong MemoryTotal, MemoryAvailable;
+            public ulong? MemoryTotal, MemoryAvailable;
             public bool UsesProcessorGroups;
-            public double? CpuPercent;
         }
 
         public static LoadSample SampleLoad() {
@@ -396,44 +407,128 @@ namespace Win11Optimizer {
     }
 }
 '@
+    Add-Type -ErrorAction Stop -TypeDefinition ($PerformanceSource + [Environment]::NewLine + $source)
+}
+
+function Get-QuickMemoryDiagnostics($Before, $After) {
+    $policy = $script:memoryPressurePolicy
+    $total = if ($After['MemoryTotal'] -gt 0) { $After['MemoryTotal'] }
+    $available = if ($null -ne $total -and $null -ne $After['MemoryAvailable'] -and
+        $After['MemoryAvailable'] -ge 0 -and $After['MemoryAvailable'] -le $total) { $After['MemoryAvailable'] }
+    $previousAvailable = if ($Before['MemoryTotal'] -gt 0 -and $null -ne $Before['MemoryAvailable'] -and
+        $Before['MemoryAvailable'] -ge 0 -and $Before['MemoryAvailable'] -le $Before['MemoryTotal']) { $Before['MemoryAvailable'] }
+    $threshold = if ($null -ne $total) { [long][math]::Ceiling([math]::Min($policy.AvailableCap, $total * $policy.AvailableRatio)) }
+    $recoveryThreshold = if ($null -ne $threshold) { $threshold + $policy.RecoveryMargin }
+    $lowMemory = if ($After['LowMemory'] -is [bool]) { $After['LowMemory'] }
+    $pagesIn = $After['PagesInputPerSecond']
+    $pagesOut = $After['PagesOutputPerSecond']
+    $paired = $null -ne $available -and $null -ne $previousAvailable -and $Before['MemoryTotal'] -eq $total
+
+    $physicalLevel = 'warning'
+    if (!$paired) {
+        $physicalLevel = 'unknown'
+        $physicalReason = 'sample-incomplete'
+    } elseif ($available -lt $threshold -and $previousAvailable -lt $threshold) {
+        if ($lowMemory -eq $true) {
+            $physicalLevel = 'high'
+            $physicalReason = 'windows-low-and-sustained'
+        } else { $physicalReason = 'sustained-low' }
+    } elseif ($lowMemory -eq $true) {
+        $physicalReason = 'windows-low'
+    } elseif ($available -lt $threshold -or $previousAvailable -lt $threshold) {
+        $physicalReason = 'brief-low'
+    } elseif ($available -lt $recoveryThreshold -and $previousAvailable -lt $recoveryThreshold -and
+        $pagesIn -gt 0 -and $pagesOut -gt 0) {
+        # Page transfers support a warning near the threshold, but can also come from file-backed activity.
+        $physicalReason = 'near-threshold-page-activity'
+    } else {
+        $physicalLevel = 'normal'
+        $physicalReason = 'available'
+    }
+
+    $charge = if ($null -ne $After['CommitCharge'] -and $After['CommitCharge'] -ge 0) { $After['CommitCharge'] }
+    $limit = if ($After['CommitLimit'] -gt 0) { $After['CommitLimit'] }
+    $headroom = $null
+    $usage = $null
+    $commitLevel = 'unknown'
+    if ($null -ne $charge -and $charge -ge 0 -and $limit -gt 0) {
+        $headroom = $limit - $charge
+        $usage = $charge / $limit
+        $commitLevel = if ($headroom -le 0 -or ($usage -ge $policy.CommitHighRatio -and $headroom -le $policy.CommitHighHeadroom)) { 'high' }
+            elseif ($usage -ge $policy.CommitWarningRatio -or $headroom -le $policy.CommitWarningHeadroom) { 'warning' }
+            else { 'normal' }
+    }
+
+    return [ordered]@{
+        physicalLevel = $physicalLevel
+        physicalReason = $physicalReason
+        totalBytes = $total
+        availableBytes = $available
+        previousAvailableBytes = $previousAvailable
+        availableRatio = if ($null -ne $available) { $available / $total } else { $null }
+        thresholdBytes = $threshold
+        recoveryThresholdBytes = $recoveryThreshold
+        lowMemory = $lowMemory
+        pagesInputPerSecond = $pagesIn
+        pagesOutputPerSecond = $pagesOut
+        commitLevel = $commitLevel
+        commitChargeBytes = $charge
+        commitLimitBytes = $limit
+        commitHeadroomBytes = $headroom
+        commitUsageRatio = $usage
+        eligibleProcessCount = $null
+    }
+}
+
+function Test-QuickMemoryRelief($Memory) {
+    return $null -ne $Memory.availableBytes -and $Memory.availableBytes -ge $Memory.recoveryThresholdBytes -and $Memory.lowMemory -ne $true
 }
 
 function Get-QuickOptimizationPressure {
-    param($Before, $After)
+    param([Collections.IDictionary]$Before, [Collections.IDictionary]$After)
 
     $cpu = $null
-    if ($After.UsesProcessorGroups) {
-        if ($null -ne $After.CpuPercent -and $After.CpuPercent -ge 0 -and $After.CpuPercent -le 100) {
-            $cpu = $After.CpuPercent
+    if ($After['UsesProcessorGroups']) {
+        if ($null -ne $After['CpuPercent'] -and $After['CpuPercent'] -ge 0 -and $After['CpuPercent'] -le 100) {
+            $cpu = $After['CpuPercent']
         }
-    } else {
-        $total = $After.CpuTotal - $Before.CpuTotal
-        $idle = $After.CpuIdle - $Before.CpuIdle
-        if ($Before.CpuTotal -gt 0 -and $total -gt 0 -and $idle -ge 0 -and $idle -le $total) {
+    } elseif ($null -ne $Before['CpuIdle'] -and $null -ne $After['CpuIdle']) {
+        $total = $After['CpuTotal'] - $Before['CpuTotal']
+        $idle = $After['CpuIdle'] - $Before['CpuIdle']
+        if ($Before['CpuTotal'] -gt 0 -and $total -gt 0 -and $idle -ge 0 -and $idle -le $total) {
             $cpu = 100 * (1 - ($idle / $total))
         }
     }
-    $available = if ($After.MemoryTotal -gt 0) { [int][math]::Floor($After.MemoryAvailable / 1MB) } else { $null }
-    $memorySampleAvailable = $Before.MemoryTotal -gt 0 -and $After.MemoryTotal -gt 0
-    $memoryThreshold = [math]::Min(4GB, $After.MemoryTotal * 0.15)
+    $memory = Get-QuickMemoryDiagnostics $Before $After
 
     return [ordered]@{
         cpuPercent = if ($null -eq $cpu) { $null } else { [math]::Round($cpu, 1) }
-        availableMB = $available
-        memorySampleAvailable = $memorySampleAvailable
+        availableMB = if ($null -ne $memory.availableBytes) { [int][math]::Floor($memory.availableBytes / 1MB) } else { $null }
+        memorySampleAvailable = $memory.physicalLevel -ne 'unknown'
         cpuPressure = $null -ne $cpu -and $cpu -ge 80
-        memoryPressure = $memorySampleAvailable -and
-            $Before.MemoryAvailable -lt $memoryThreshold -and $After.MemoryAvailable -lt $memoryThreshold
+        memoryPressure = $memory.physicalLevel -eq 'high'
+        memoryDiagnostics = $memory
     }
 }
 
 function Get-QuickOptimizationLoad {
+    param($MemoryQuery)
+
     $load = [Win11Optimizer.QuickNative]::SampleLoad()
-    if ($load.UsesProcessorGroups) {
-        Import-Module -Name (Join-Path $PSScriptRoot 'PerformanceStatus.psm1') -Scope Local -ErrorAction Stop
-        $load.CpuPercent = PerformanceStatus\Get-PerformanceCpuPercent
+    $metrics = if ($MemoryQuery) { $MemoryQuery.Read() }
+    return [ordered]@{
+        UsesProcessorGroups = $load.UsesProcessorGroups
+        CpuTotal = $load.CpuTotal
+        CpuIdle = $load.CpuIdle
+        CpuPercent = if ($metrics) { $metrics.CpuPercent } else { $null }
+        MemoryTotal = $load.MemoryTotal
+        MemoryAvailable = $load.MemoryAvailable
+        LowMemory = if ($metrics) { $metrics.LowMemory } else { $null }
+        PagesInputPerSecond = if ($metrics) { $metrics.PagesInputPerSecond } else { $null }
+        PagesOutputPerSecond = if ($metrics) { $metrics.PagesOutputPerSecond } else { $null }
+        CommitCharge = if ($metrics) { $metrics.CommitUsedBytes } else { $null }
+        CommitLimit = if ($metrics) { $metrics.CommitLimitBytes } else { $null }
     }
-    return $load
 }
 
 function Enter-QuickOptimizationGate {
@@ -606,4 +701,4 @@ function Get-ActiveMemoryThreads {
     finally { $process.Dispose() }
 }
 
-Export-ModuleMember -Function Initialize-QuickOptimizationNative, Get-QuickOptimizationLoad, Get-QuickOptimizationPressure, Get-QuickOptimizationSnapshot, Get-QuickOptimizationProtection, Get-QuickOptimizationPlan, Get-ActiveMemoryThreads, Enter-QuickOptimizationGate
+Export-ModuleMember -Function Initialize-QuickOptimizationNative, Get-QuickOptimizationLoad, Get-QuickOptimizationPressure, Test-QuickMemoryRelief, Get-QuickOptimizationSnapshot, Get-QuickOptimizationProtection, Get-QuickOptimizationPlan, Get-ActiveMemoryThreads, Enter-QuickOptimizationGate

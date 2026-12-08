@@ -1,3 +1,25 @@
+type MemoryPressureLevel = "normal" | "warning" | "high" | "unknown";
+
+export interface QuickMemoryDiagnostics {
+  physicalLevel: MemoryPressureLevel;
+  physicalReason: "available" | "sample-incomplete" | "windows-low-and-sustained" | "sustained-low" | "brief-low" | "windows-low" | "near-threshold-page-activity";
+  totalBytes: number | null;
+  availableBytes: number | null;
+  previousAvailableBytes: number | null;
+  availableRatio: number | null;
+  thresholdBytes: number | null;
+  recoveryThresholdBytes: number | null;
+  lowMemory: boolean | null;
+  pagesInputPerSecond: number | null;
+  pagesOutputPerSecond: number | null;
+  commitLevel: MemoryPressureLevel;
+  commitChargeBytes: number | null;
+  commitLimitBytes: number | null;
+  commitHeadroomBytes: number | null;
+  commitUsageRatio: number | null;
+  eligibleProcessCount: number | null;
+}
+
 export interface QuickOptimizationResult {
   outcome: "applied" | "no-pressure" | "no-eligible-process" | "no-applicable-adjustment" | "sample-unavailable" | "failed";
   reason?: "pending-restoration";
@@ -5,6 +27,7 @@ export interface QuickOptimizationResult {
   cpuPercent: number | null;
   availableMB: number | null;
   memoryPressure: boolean;
+  memoryDiagnostics?: QuickMemoryDiagnostics;
   cpuPressure: boolean;
   coverage?: { scanned: number; protected: number; eligible: number };
   adjustments: Array<{ name: string; pid: number; cpu: boolean; memory: boolean }>;
@@ -16,6 +39,7 @@ export interface QuickOptimizationResult {
 export interface QuickOptimizationRestoreStatus {
   outcome: "restoring" | "restored" | "restore-failed";
   remaining: Array<{ name: string; pid: number }>;
+  memoryRelieved?: true;
 }
 
 export interface QuickOptimizationStartupRestoration {

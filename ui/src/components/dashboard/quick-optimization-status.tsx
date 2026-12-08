@@ -1,13 +1,47 @@
 import { AlertTriangle, CheckCircle2, ChevronDown, Loader2, Zap } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import type { QuickOptimizationStartupRestoration, QuickOptimizationState } from "@/types/performance";
+import type { QuickMemoryDiagnostics, QuickOptimizationRestoration, QuickOptimizationStartupRestoration, QuickOptimizationState } from "@/types/performance";
 
 const startupMessages: Record<QuickOptimizationStartupRestoration["outcome"], string> = {
   restored: "已恢复上次调度留下的临时调整。",
   "restore-failed": "上次调度的临时调整未能全部恢复。",
   deferred: "上次调度的临时调整仍在等待恢复。",
 };
+
+const physicalMemoryMessages: Record<QuickMemoryDiagnostics["physicalReason"], string> = {
+  available: "本次采样的可用物理内存充足。",
+  "sample-incomplete": "物理内存采样不完整，无法判定压力。",
+  "windows-low-and-sustained": "可用物理内存连续低于阈值，且 Windows 报告低内存。",
+  "sustained-low": "可用物理内存持续偏低，暂未确认达到调度条件。",
+  "brief-low": "可用物理内存短时偏低，本次未达到调度条件。",
+  "windows-low": "Windows 报告低内存，连续物理内存样本未达到调度条件。",
+  "near-threshold-page-activity": "可用物理内存接近阈值，并观察到页面读写活动。",
+};
+
+function describePhysicalMemory(memory: QuickMemoryDiagnostics, applied: boolean, restoration?: QuickOptimizationRestoration) {
+  if (restoration?.outcome !== "unknown" && restoration?.memoryRelieved) return "内存压力已缓解，已恢复线程内存优先级。";
+  const observation = physicalMemoryMessages[memory.physicalReason];
+  if (memory.physicalLevel !== "high") return observation;
+  if (applied) return `${observation}本次已临时降低线程内存优先级。`;
+  if (memory.eligibleProcessCount === 0) return `${observation}未找到安全的内存调度目标。`;
+  if (memory.eligibleProcessCount === null) return `${observation}尚未确认安全的内存调度目标。`;
+  return `${observation}找到候选进程，本次没有应用内存调整。`;
+}
+
+function formatMemoryBytes(bytes: number | null) {
+  if (bytes === null) return "未知";
+  const mib = bytes / 1024 ** 2;
+  return Math.abs(mib) >= 1024 ? `${(mib / 1024).toFixed(2)} GiB` : `${mib.toFixed(1)} MiB`;
+}
+
+function formatMemoryRatio(ratio: number | null) {
+  return ratio === null ? "未知" : `${(ratio * 100).toFixed(1)}%`;
+}
+
+function formatPageRate(rate: number | null) {
+  return rate === null ? "未知" : `${rate} 页/秒`;
+}
 
 function statusMessage(state: QuickOptimizationState): string | null {
   if (state === null) return null;
@@ -55,14 +89,31 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
     || startup?.outcome === "restore-failed";
   const unknown = result?.restoration?.outcome === "unknown";
   const deferred = startup?.outcome === "deferred";
-  const warning = unknown || deferred || state === "operation-busy" || result?.outcome === "sample-unavailable";
+  const memory = result?.memoryDiagnostics;
+  const adjustments = result?.adjustments ?? [];
+  const memoryApplied = adjustments.some((adjustment) => adjustment.memory);
+  const commitMessage = memory?.commitLevel === "high" ? (
+    memory.commitHeadroomBytes !== null && memory.commitHeadroomBytes <= 0 ? "系统提交额度已达到上限。" : "系统提交额度存在耗尽风险。"
+  ) : memory?.commitLevel === "warning" ? "系统提交额度偏紧，存在内存分配风险。" : null;
+  const warning = unknown || deferred || state === "operation-busy" || result?.outcome === "sample-unavailable"
+    || memory?.physicalLevel === "warning" || (memory?.physicalLevel === "high" && !memoryApplied) || !!commitMessage;
   const showLog = failed || unknown || deferred;
   const succeeded = result?.outcome === "applied" || startup?.outcome === "restored";
   const variant = failed ? "destructive" : warning ? "warning" : succeeded ? "success" : "default";
   const Icon = failed || warning ? AlertTriangle : succeeded ? CheckCircle2 : Zap;
-  const hasMetrics = result && (result.coverage || Number.isFinite(result.cpuPercent) || Number.isFinite(result.availableMB));
-  const adjustments = result?.adjustments ?? [];
+  const hasMetrics = result && (memory || result.coverage || Number.isFinite(result.cpuPercent) || Number.isFinite(result.availableMB));
   const hasDetails = hasMetrics || adjustments.length > 0 || remaining.length > 0;
+  const memoryMetrics = memory ? [
+    ["可用物理内存", `${formatMemoryBytes(memory.availableBytes)} / ${formatMemoryBytes(memory.totalBytes)}（${formatMemoryRatio(memory.availableRatio)}）`],
+    ["前次可用物理内存", formatMemoryBytes(memory.previousAvailableBytes)],
+    ["调度参考阈值", formatMemoryBytes(memory.thresholdBytes)],
+    ["恢复参考阈值", formatMemoryBytes(memory.recoveryThresholdBytes)],
+    ["Windows 低内存通知", memory.lowMemory === null ? "未知" : memory.lowMemory ? "已触发" : "未触发"],
+    ["页面读入", formatPageRate(memory.pagesInputPerSecond)],
+    ["页面写出", formatPageRate(memory.pagesOutputPerSecond)],
+    ["提交额度", `${formatMemoryBytes(memory.commitChargeBytes)} / ${formatMemoryBytes(memory.commitLimitBytes)}（${formatMemoryRatio(memory.commitUsageRatio)}）`],
+    ["剩余提交额度", formatMemoryBytes(memory.commitHeadroomBytes)],
+  ] : [];
 
   return (
     <Alert
@@ -76,7 +127,11 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
         </Button>
       )}
     >
-      <div role="status" aria-atomic="true">{message}</div>
+      <div role="status" aria-atomic="true">
+        <div>{message}</div>
+        {memory && <p className="mt-1 text-muted-foreground">{describePhysicalMemory(memory, memoryApplied, result?.restoration)}</p>}
+        {commitMessage && <p className="mt-1 text-muted-foreground">{commitMessage}</p>}
+      </div>
       {hasDetails && (
         <details className="optimizer-notice-disclosure">
           <summary><ChevronDown className="optimizer-disclosure-chevron size-3.5" aria-hidden="true" />查看调度详情</summary>
@@ -96,11 +151,17 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
                     <dd>{result.cpuPercent.toFixed(1)}%{result.cpuPressure ? "（达到调度条件）" : ""}</dd>
                   </div>
                 )}
-                {typeof result.availableMB === "number" && Number.isFinite(result.availableMB) && (
+                {!memory && typeof result.availableMB === "number" && Number.isFinite(result.availableMB) && (
                   <div className="flex gap-1">
                     <dt>可用内存</dt>
                     <dd>{Math.round(result.availableMB)} MB{result.memoryPressure ? "（达到调度条件）" : ""}</dd>
                   </div>
+                )}
+                {memoryMetrics.map(([label, value]) => (
+                  <div key={label} className="flex gap-1"><dt>{label}</dt><dd>{value}</dd></div>
+                ))}
+                {memory?.eligibleProcessCount != null && (
+                  <div className="flex gap-1"><dt>内存调度候选进程</dt><dd>{memory.eligibleProcessCount}</dd></div>
                 )}
               </dl>
             )}

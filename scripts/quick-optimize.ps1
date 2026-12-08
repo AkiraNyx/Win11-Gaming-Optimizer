@@ -25,6 +25,8 @@ $mutex = $null
 $locked = $false
 $reported = $false
 $mutationAuthorized = $false
+$memoryQuery = $null
+$memoryRelieved = $false
 $recoveryStatus = [ordered]@{ outcome = 'restore-failed'; remaining = @() }
 $recoveryPath = $null
 $recoveryRows = @()
@@ -185,13 +187,17 @@ function Restore-QuickTarget([int]$Index, [bool]$Cpu = $true, [bool]$Memory = $t
 }
 
 function Restore-QuickProtectedTargets([hashtable]$Protection, [bool]$CpuRelieved = $false, [bool]$MemoryRelieved = $false) {
+    $restoredAfterMemoryRelief = $false
     for ($i = $targets.Count - 1; $i -ge 0; $i--) {
         $entry = $targets[$i]
         if (!$entry.Target.Alive -or $Protection.ContainsKey($entry.Id)) { $entry.RestoreRequired = $true }
         if ($entry.RestoreRequired -or $CpuRelieved -or $MemoryRelieved) {
+            $restoreForMemoryRelief = $MemoryRelieved -and !$entry.RestoreRequired -and $entry.MemoryPending -and $entry.Target.MemoryApplied
             Restore-QuickTarget $i ($entry.RestoreRequired -or $CpuRelieved) ($entry.RestoreRequired -or $MemoryRelieved)
+            if ($restoreForMemoryRelief -and !$entry.MemoryPending) { $restoredAfterMemoryRelief = $true }
         }
     }
+    if ($restoredAfterMemoryRelief -and !($targets | Where-Object MemoryPending)) { $script:memoryRelieved = $true }
 }
 
 function Complete-QuickRestoration {
@@ -210,10 +216,12 @@ function Complete-QuickRestoration {
         }
     }
     if ($ReportPath -and $script:mutationAuthorized) {
-        Write-QuickReportFile "$ReportPath.restore" ([ordered]@{
+        $restoration = [ordered]@{
             outcome = if ($targets.Count -gt 0) { 'restore-failed' } else { 'restored' }
             remaining = @($targets | ForEach-Object { [ordered]@{ name = $_.Name; pid = $_.Id } })
-        })
+        }
+        if ($memoryRelieved) { $restoration.memoryRelieved = $true }
+        Write-QuickReportFile "$ReportPath.restore" $restoration
     }
 }
 
@@ -242,7 +250,19 @@ try {
     }
 
     Import-Module -Name (Join-Path $PSScriptRoot 'modules\QuickOptimization.psm1') -Force
-    Initialize-QuickOptimizationNative
+    $performanceSource = if (!$RecoverOnly) {
+        try {
+            Import-Module -Name (Join-Path $PSScriptRoot 'modules\PerformanceStatus.psm1')
+            if (!('Win11Optimizer.PerformanceStatusNative' -as [type])) { Get-PerformanceStatusNativeSource }
+        } catch {
+            Write-QuickDiagnostic "Optional memory telemetry unavailable: $($_.Exception.Message)"
+        }
+    }
+    try { Initialize-QuickOptimizationNative $performanceSource } catch {
+        if (!$performanceSource) { throw }
+        Write-QuickDiagnostic "Could not initialize memory telemetry together with scheduling: $($_.Exception.Message)"
+        Initialize-QuickOptimizationNative
+    }
 
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $userSid = $identity.User.Value } finally { $identity.Dispose() }
@@ -259,12 +279,23 @@ try {
     $beforeProcesses = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
     $beforeLoad = Get-QuickOptimizationLoad
     $sample = [Diagnostics.Stopwatch]::StartNew()
-    Start-Sleep -Milliseconds 1200
-    $afterLoad = Get-QuickOptimizationLoad
+    try {
+        if ('Win11Optimizer.PerformanceStatusNative' -as [type]) {
+            $memoryQuery = New-PerformanceMemoryPressureQuery
+            [void]$memoryQuery.Read()
+        }
+    } catch {
+        Write-QuickDiagnostic "Optional memory telemetry unavailable: $($_.Exception.Message)"
+        if ($memoryQuery) { $memoryQuery.Dispose(); $memoryQuery = $null }
+    }
+    # A multi-group CPU reading uses the PDH interval. Single-group CPU time already has its baseline.
+    $sampleDelay = if ($beforeLoad.UsesProcessorGroups) { 1200 } else { [math]::Max(0, 1200 - $sample.ElapsedMilliseconds) }
+    if ($sampleDelay -gt 0) { Start-Sleep -Milliseconds $sampleDelay }
+    $afterLoad = Get-QuickOptimizationLoad $memoryQuery
     $afterProcesses = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
     $sample.Stop()
     $pressure = Get-QuickOptimizationPressure $beforeLoad $afterLoad
-    foreach ($key in @('cpuPercent', 'availableMB', 'cpuPressure', 'memoryPressure')) { $result[$key] = $pressure[$key] }
+    foreach ($key in @('cpuPercent', 'availableMB', 'cpuPressure', 'memoryPressure', 'memoryDiagnostics')) { $result[$key] = $pressure[$key] }
 
     if ($null -eq $result.cpuPercent -and $null -eq $result.availableMB) {
         $result.outcome = 'sample-unavailable'
@@ -286,6 +317,9 @@ try {
     if (!$underPressure) { return }
 
     $result.outcome = 'no-eligible-process'
+    if ($result.memoryPressure) {
+        $result.memoryDiagnostics.eligibleProcessCount = @($planResult.Entries | Where-Object Memory).Count
+    }
     $plan = @($planResult.Entries | Sort-Object -Property @{ Expression = 'CpuShare'; Descending = $true }, @{ Expression = { $_.Process.WorkingSet }; Descending = $true })
     if ($plan.Count -eq 0) { return }
     $result.outcome = 'no-applicable-adjustment'
@@ -376,14 +410,13 @@ try {
         if ($lease.ElapsedMilliseconds -ge ($durationSeconds * 1000 - 1000) -or (Test-QuickReleaseRequested)) { break }
         $refreshProtection = $false
         if ($lease.Elapsed.TotalMilliseconds -ge $nextLoadAt) {
-            $currentLoad = Get-QuickOptimizationLoad
+            $currentLoad = Get-QuickOptimizationLoad $memoryQuery
             $currentPressure = Get-QuickOptimizationPressure $lastLoad $currentLoad
             if ($cpuReliefSamples -lt 2) {
                 $cpuReliefSamples = if ($null -ne $currentPressure.cpuPercent -and $currentPressure.cpuPercent -lt 65) { $cpuReliefSamples + 1 } else { 0 }
             }
-            $memoryReliefBytes = [math]::Min(4GB, $currentLoad.MemoryTotal * 0.15) + 384MB
             if ($memoryReliefSamples -lt 2) {
-                $memoryReliefSamples = if ($currentLoad.MemoryTotal -gt 0 -and $currentLoad.MemoryAvailable -ge $memoryReliefBytes) { $memoryReliefSamples + 1 } else { 0 }
+                $memoryReliefSamples = if (Test-QuickMemoryRelief $currentPressure.memoryDiagnostics) { $memoryReliefSamples + 1 } else { 0 }
             }
             $audioOwners = Get-QuickOptimizationActiveAudioProcessIds
             $refreshProtection = $true
@@ -409,6 +442,7 @@ try {
     try {
         if (!$RecoverOnly) { Complete-QuickRestoration }
     } finally {
+        if ($memoryQuery) { $memoryQuery.Dispose() }
         if ($locked) { $mutex.ReleaseMutex() }
         if ($mutex) { $mutex.Dispose() }
         $ownerExited = $owner -and $owner.HasExited

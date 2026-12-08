@@ -141,9 +141,23 @@ async function runNoticeChecks(page) {
   const operationId = '674553e4-61a9-4f7c-8fdd-5cdb1ec2ab59';
   const restorePath = `${quickPath}/${operationId}`;
   const statusPath = url => url.pathname === '/api/status';
+  const gib = 1024 ** 3;
+  const ampleMemory = {
+    physicalLevel: 'normal', physicalReason: 'available', lowMemory: false,
+    totalBytes: 16 * gib, availableBytes: 8 * gib, previousAvailableBytes: 8.1 * gib, availableRatio: 0.5,
+    thresholdBytes: 2.4 * gib, recoveryThresholdBytes: 2.775 * gib,
+    pagesInputPerSecond: 2400, pagesOutputPerSecond: 1400,
+    commitLevel: 'normal', commitChargeBytes: 7 * gib, commitLimitBytes: 24 * gib,
+    commitHeadroomBytes: 17 * gib, commitUsageRatio: 7 / 24, eligibleProcessCount: null,
+  };
+  const pressuredMemory = {
+    ...ampleMemory,
+    physicalLevel: 'high', physicalReason: 'windows-low-and-sustained', lowMemory: true,
+    availableBytes: 1.25 * gib, previousAvailableBytes: 1.5 * gib, availableRatio: 1.25 / 16, eligibleProcessCount: 1,
+  };
   const tests = [
     { outcome: 'no-pressure', tone: 'info', message: '无需调整', token: '--ax-color-accent-text' },
-    { outcome: 'applied', tone: 'success', message: '已临时调整 1 个后台进程', token: '--ax-color-success' },
+    { outcome: 'applied', tone: 'success', message: '已临时调整 1 个后台进程', token: '--ax-color-success', eligible: 1, memoryDiagnostics: pressuredMemory },
     { outcome: 'no-applicable-adjustment', tone: 'info', message: '本次没有可应用的调整', token: '--ax-color-accent-text', eligible: 2 },
     { outcome: 'sample-unavailable', tone: 'warning', message: '负载或应用活动数据', token: '--ax-color-warning', availableMB: 8192 },
     { outcome: 'failed', tone: 'danger', message: '一键优化未完成', token: '--ax-color-danger' },
@@ -158,10 +172,11 @@ async function runNoticeChecks(page) {
     return route.fulfill({ json: {
       operationId,
       outcome: test.outcome,
-      ...(test.eligible ? { coverage: { scanned: 396, protected: 362, eligible: test.eligible } } : {}),
+      ...(test.eligible !== undefined ? { coverage: { scanned: 396, protected: 362, eligible: test.eligible } } : {}),
       cpuPercent: applied ? 88 : null,
       availableMB: applied || test.eligible ? 1900 : test.availableMB ?? null,
-      memoryPressure: applied || !!test.eligible,
+      memoryPressure: test.memoryDiagnostics ? test.memoryDiagnostics.physicalLevel === 'high' : applied || !!test.eligible,
+      memoryDiagnostics: test.memoryDiagnostics,
       cpuPressure: applied,
       adjustments: applied ? [{ name: 'TestBackgroundApp', pid: 701, cpu: true, memory: true }] : [],
       durationSeconds: applied ? 45 : 0,
@@ -174,6 +189,7 @@ async function runNoticeChecks(page) {
     return route.fulfill({ json: {
       outcome: restoreOutcome,
       remaining: restoreOutcome === 'restore-failed' ? [{ name: 'TestRemainingApp', pid: 701 }] : [],
+      ...(restoreOutcome === 'restored' && test.memoryDiagnostics?.physicalLevel === 'high' ? { memoryRelieved: true } : {}),
     } });
   };
   const logFixture = route => {
@@ -230,6 +246,7 @@ async function runNoticeChecks(page) {
 
         if (test.outcome === 'applied' && theme === 'day') {
           await result.getByText('异常结束后，下次在同一用户会话启动时会尝试恢复。', { exact: false }).waitFor();
+          await result.getByText('本次已临时降低线程内存优先级。', { exact: false }).waitFor();
           const details = result.locator('details');
           const summary = details.locator('summary');
           assert.equal(await details.getAttribute('open'), null);
@@ -246,6 +263,7 @@ async function runNoticeChecks(page) {
           restoreOutcome = theme === 'day' ? 'restored' : 'restore-failed';
           if (theme === 'day') {
             await notice.getByText('一键优化的临时调整均已恢复。', { exact: true }).waitFor();
+            await notice.getByText('内存压力已缓解，已恢复线程内存优先级。', { exact: true }).waitFor();
           } else {
             await notice.getByText('一键优化的临时调整未能全部恢复，请查看运行日志。', { exact: true }).waitFor();
             await notice.locator('summary').press('Enter');
@@ -282,6 +300,29 @@ async function runNoticeChecks(page) {
     await notice.getByText('396', { exact: true }).waitFor();
     await notice.getByText('符合调度条件', { exact: true }).waitFor();
     assert.equal(await quick.getAttribute('aria-busy'), 'false');
+
+    test = { outcome: 'no-pressure', memoryDiagnostics: {
+      ...ampleMemory, commitLevel: 'high', commitChargeBytes: 24 * gib, commitUsageRatio: 1, commitHeadroomBytes: 0,
+    } };
+    await page.getByRole('region', { name: '系统资源总览', exact: true }).getByRole('button', { name: '一键优化', exact: true }).click();
+    await notice.getByText('本次采样的可用物理内存充足。', { exact: true }).waitFor();
+    await notice.getByText('系统提交额度已达到上限。', { exact: true }).waitFor();
+    assert.equal(await notice.getAttribute('data-tone'), 'warning');
+    assert.equal(await quick.getAttribute('aria-busy'), 'false');
+
+    test = { outcome: 'no-pressure', memoryDiagnostics: {
+      ...pressuredMemory, physicalLevel: 'warning', physicalReason: 'sustained-low',
+      lowMemory: null, pagesInputPerSecond: 0, pagesOutputPerSecond: null, eligibleProcessCount: null,
+    } };
+    await quick.click();
+    await notice.getByText('可用物理内存持续偏低，暂未确认达到调度条件。', { exact: true }).waitFor();
+    await notice.locator('summary').press('Enter');
+    await notice.getByText('0 页/秒', { exact: true }).waitFor();
+    assert.equal(await notice.getByText('未知', { exact: true }).count(), 2);
+
+    test = { outcome: 'no-eligible-process', eligible: 0, memoryDiagnostics: { ...pressuredMemory, eligibleProcessCount: 0 } };
+    await quick.click();
+    await notice.getByText('未找到安全的内存调度目标。', { exact: false }).waitFor();
 
     test = { httpError: true };
     await quick.click();

@@ -548,6 +548,15 @@ test("the Windows quick optimization launcher delivers its report separately fro
   assert.equal(fs.readFileSync(`${reportPath}.log`, "utf8"), "fixture diagnostic");
 });
 
+const quickMemoryFixture = {
+  physicalLevel: "high", physicalReason: "windows-low-and-sustained", lowMemory: true,
+  totalBytes: 16 * 1024 ** 3, availableBytes: 1000 * 1024 ** 2, previousAvailableBytes: 1250 * 1024 ** 2, availableRatio: 1000 / 16384,
+  thresholdBytes: 16 * 1024 ** 3 * 0.15, recoveryThresholdBytes: 16 * 1024 ** 3 * 0.15 + 384 * 1024 ** 2,
+  pagesInputPerSecond: 0, pagesOutputPerSecond: null,
+  commitLevel: "high", commitChargeBytes: 23 * 1024 ** 3, commitLimitBytes: 22 * 1024 ** 3,
+  commitHeadroomBytes: -(1024 ** 3), commitUsageRatio: 23 / 22, eligibleProcessCount: 1,
+};
+
 test("quick optimization reads only the published result and rejects invalid, missing, or oversized reports", async (context) => {
   const { readQuickOptimizationResult } = require("./server");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick-report-"));
@@ -558,7 +567,9 @@ test("quick optimization reads only the published result and rejects invalid, mi
     fs.rmSync(tempPath, { force: true });
     fs.rmdirSync(directory);
   });
-  const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null });
+  const readReport = (timeout, exitCode = null) => readQuickOptimizationResult(
+    Object.assign(new EventEmitter(), { exitCode, signalCode: null }), reportPath, timeout,
+  );
   const result = {
     outcome: "applied",
     cpuPercent: 85,
@@ -570,12 +581,23 @@ test("quick optimization reads only the published result and rejects invalid, mi
     durationSeconds: 45,
   };
   fs.writeFileSync(tempPath, JSON.stringify(result));
-  await assert.rejects(readQuickOptimizationResult(child, reportPath, 5), /timed out/);
+  await assert.rejects(readReport(5), /timed out/);
   fs.renameSync(tempPath, reportPath);
-  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), result);
+  assert.deepEqual(await readReport(), result);
+  const measured = { ...result, memoryDiagnostics: quickMemoryFixture };
+  fs.writeFileSync(reportPath, JSON.stringify(measured));
+  assert.deepEqual(await readReport(), measured);
+  for (const altered of [
+    { physicalLevel: "normal", physicalReason: "available" },
+    { availableRatio: 1.01 }, { lowMemory: 0 }, { pagesInputPerSecond: -1 },
+    { pagesOutputPerSecond: undefined }, { eligibleProcessCount: 13 },
+  ]) {
+    fs.writeFileSync(reportPath, JSON.stringify({ ...result, memoryDiagnostics: { ...quickMemoryFixture, ...altered } }));
+    await assert.rejects(readReport(), /invalid result/);
+  }
   const noAdjustment = { ...result, outcome: "no-applicable-adjustment", adjustments: [], durationSeconds: 0 };
   fs.writeFileSync(reportPath, JSON.stringify(noAdjustment));
-  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), noAdjustment);
+  assert.deepEqual(await readReport(), noAdjustment);
   const pending = {
     ...noAdjustment,
     outcome: "failed",
@@ -583,20 +605,19 @@ test("quick optimization reads only the published result and rejects invalid, mi
     pendingRecovery: { outcome: "restore-failed", remaining: [{ name: "Test process", pid: 123 }] },
   };
   fs.writeFileSync(reportPath, JSON.stringify(pending));
-  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), pending);
+  assert.deepEqual(await readReport(), pending);
   fs.writeFileSync(reportPath, JSON.stringify({ ...pending, pendingRecovery: undefined }));
-  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
+  await assert.rejects(readReport(), /invalid result/);
   fs.writeFileSync(reportPath, JSON.stringify({ ...pending, pendingRecovery: { outcome: "restored", remaining: [] } }));
-  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
+  await assert.rejects(readReport(), /invalid result/);
   fs.writeFileSync(reportPath, JSON.stringify({ ...result, adjustments: [] }));
-  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
+  await assert.rejects(readReport(), /invalid result/);
   fs.writeFileSync(reportPath, JSON.stringify({ ...result, coverage: { scanned: 10, protected: 9, eligible: 2 } }));
-  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
+  await assert.rejects(readReport(), /invalid result/);
   fs.writeFileSync(reportPath, Buffer.alloc(1024 * 1024 + 1, 0x20));
-  await assert.rejects(readQuickOptimizationResult(child, reportPath), /size limit/);
+  await assert.rejects(readReport(), /size limit/);
   fs.unlinkSync(reportPath);
-  child.exitCode = 1;
-  await assert.rejects(readQuickOptimizationResult(child, reportPath), /exited without a report/);
+  await assert.rejects(readReport(undefined, 1), /exited without a report/);
 });
 
 test("orderly server shutdown requests quick restoration and waits only a bounded time", async (context) => {
@@ -667,13 +688,14 @@ test("quick restoration keeps its result and log through another operation and a
       };
       try {
         const quick = app.beginOperation("quick-optimize", "Sampling");
-        const targets = [{ name: "Test process", pid: 123, cpu: true, memory: false }];
+        const targets = [{ name: "Test process", pid: 123, cpu: true, memory: true }];
         const worker = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, unref() {} });
         let report;
         const result = await app.runQuickOptimization(quick, (_script, filename) => {
           report = filename;
-          fs.writeFileSync(report, JSON.stringify({ outcome: "applied", cpuPercent: 90, availableMB: 4000,
-            cpuPressure: true, memoryPressure: false, adjustments: targets, durationSeconds: 45 }));
+          fs.writeFileSync(report, JSON.stringify({ outcome: "applied", cpuPercent: 90, availableMB: 1000,
+            cpuPressure: true, memoryPressure: true, adjustments: targets, durationSeconds: 45,
+            coverage: { scanned: 4, protected: 1, eligible: 1 }, memoryDiagnostics: ${JSON.stringify(quickMemoryFixture)} }));
           return worker;
         });
         assert.deepEqual({ operationId: result.operationId, restorationPending: result.restorationPending },
@@ -691,7 +713,7 @@ test("quick restoration keeps its result and log through another operation and a
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(shutdownSettled, false);
 
-        const restoration = { outcome: "restore-failed", remaining: [{ name: targets[0].name, pid: targets[0].pid }] };
+        const restoration = { outcome: "restore-failed", remaining: [{ name: targets[0].name, pid: targets[0].pid }], memoryRelieved: true };
         fs.writeFileSync(report + ".log", "Test restoration diagnostic");
         fs.writeFileSync(report + ".restore", JSON.stringify(restoration));
         worker.emit("close");
@@ -701,6 +723,9 @@ test("quick restoration keeps its result and log through another operation and a
         assert.equal(status.running, false);
         assert.deepEqual(status.result.restoration, restoration);
         assert.ok(status.log.includes("[ERR] Test restoration diagnostic"));
+        assert.ok(status.log.some(line => line.includes("Physical memory high (windows-low-and-sustained)")));
+        assert.ok(status.log.some(line => line.includes("page input 0 pages/s, page output unknown")));
+        assert.ok(status.log.some(line => line.includes("pressure eased and the thread priority adjustments were restored")));
         assert.deepEqual(await read("/api/quick-optimize/" + quick.id), restoration);
         assert.equal((await read("/api/status")).operationId, other.id);
       } finally {
@@ -808,6 +833,8 @@ test("quick cancellation cannot replace a worker's apply gate and restoration re
   const result = { outcome: "restore-failed", remaining: [{ name: "test process", pid: 82 }] };
   fs.writeFileSync(restoration, JSON.stringify(result));
   assert.deepEqual(await readQuickRestorationStatus(reportPath), result);
+  fs.writeFileSync(restoration, JSON.stringify({ ...result, memoryRelieved: false }));
+  await assert.rejects(readQuickRestorationStatus(reportPath), /Invalid/);
   fs.writeFileSync(restoration, JSON.stringify({ ...result, outcome: "restored" }));
   await assert.rejects(readQuickRestorationStatus(reportPath), /Invalid/);
 });

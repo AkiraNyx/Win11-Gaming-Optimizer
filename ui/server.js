@@ -881,12 +881,51 @@ async function recoverQuickOptimizationAtStartup() {
 
 const QUICK_OPTIMIZE_MESSAGES = new Map([
   ["applied", "Temporary background process adjustments applied"],
-  ["no-pressure", "No CPU or memory pressure detected"],
+  ["no-pressure", "CPU and memory scheduling conditions were not met"],
   ["no-eligible-process", "No eligible background process found"],
   ["no-applicable-adjustment", "No scheduling change could be applied to the eligible background processes"],
-  ["sample-unavailable", "CPU and memory load could not be sampled"],
+  ["sample-unavailable", "System load or application activity could not be fully sampled"],
   ["failed", "Quick optimization failed"],
 ]);
+
+const MEMORY_PRESSURE_LEVELS = ["normal", "warning", "high", "unknown"];
+const PHYSICAL_PRESSURE_REASONS = {
+  normal: ["available"],
+  warning: ["sustained-low", "brief-low", "windows-low", "near-threshold-page-activity"],
+  high: ["windows-low-and-sustained"],
+  unknown: ["sample-incomplete"],
+};
+
+function isNullableQuickMetric(value) {
+  return value === null || (Number.isFinite(value) && value >= 0);
+}
+
+function isQuickMemoryDiagnostics(memory, memoryPressure, coverage) {
+  return memory && MEMORY_PRESSURE_LEVELS.includes(memory.physicalLevel)
+    && PHYSICAL_PRESSURE_REASONS[memory.physicalLevel].includes(memory.physicalReason)
+    && (memory.physicalLevel === "high") === memoryPressure
+    && MEMORY_PRESSURE_LEVELS.includes(memory.commitLevel)
+    && [
+      memory.totalBytes, memory.availableBytes, memory.previousAvailableBytes, memory.availableRatio, memory.thresholdBytes, memory.recoveryThresholdBytes,
+      memory.pagesInputPerSecond, memory.pagesOutputPerSecond, memory.commitChargeBytes, memory.commitLimitBytes, memory.commitUsageRatio,
+    ].every(isNullableQuickMetric)
+    && !(memory.availableRatio > 1)
+    && (memory.lowMemory === null || typeof memory.lowMemory === "boolean")
+    && (memory.commitHeadroomBytes === null || Number.isFinite(memory.commitHeadroomBytes))
+    && (memory.eligibleProcessCount === null || (memoryPressure && coverage
+      && Number.isSafeInteger(memory.eligibleProcessCount) && memory.eligibleProcessCount >= 0
+      && memory.eligibleProcessCount <= coverage.eligible));
+}
+
+function describeQuickMemoryDiagnostics(memory) {
+  const size = (bytes) => bytes === null ? "unknown" : `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  const ratio = (value) => value === null ? "unknown" : `${(value * 100).toFixed(1)}%`;
+  return [
+    `Physical memory ${memory.physicalLevel} (${memory.physicalReason}). Available ${size(memory.previousAvailableBytes)} → ${size(memory.availableBytes)} of ${size(memory.totalBytes)} (${ratio(memory.availableRatio)}), threshold ${size(memory.thresholdBytes)}, recovery ${size(memory.recoveryThresholdBytes)}.`,
+    `Windows low memory ${memory.lowMemory ?? "unknown"}, page input ${memory.pagesInputPerSecond ?? "unknown"} pages/s, page output ${memory.pagesOutputPerSecond ?? "unknown"} pages/s, eligible processes ${memory.eligibleProcessCount ?? "unknown"}.`,
+    `Commit ${memory.commitLevel}. Charge ${size(memory.commitChargeBytes)} / ${size(memory.commitLimitBytes)} (${ratio(memory.commitUsageRatio)}), headroom ${size(memory.commitHeadroomBytes)}.`,
+  ];
+}
 
 const STOP_MEM_REDUCT_COMMAND = [
   "$ErrorActionPreference = 'Stop'",
@@ -928,7 +967,6 @@ function parseQuickOptimizationResult(contents) {
   if (contents.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) throw new Error("Quick optimization worker report exceeded its size limit");
   try {
     const result = JSON.parse(contents.toString("utf8"));
-    const validMetric = (value) => value === null || (Number.isFinite(value) && value >= 0);
     const coverage = result?.coverage;
     const validCoverage = coverage === undefined || (coverage
       && [coverage.scanned, coverage.protected, coverage.eligible].every((value) => Number.isSafeInteger(value) && value >= 0)
@@ -939,10 +977,11 @@ function parseQuickOptimizationResult(contents) {
     if (QUICK_OPTIMIZE_MESSAGES.has(result?.outcome)
       && validPendingRecovery
       && result.operationId === undefined && result.restorationPending === undefined
-      && validMetric(result.cpuPercent) && !(result.cpuPercent > 100)
-      && validMetric(result.availableMB)
+      && isNullableQuickMetric(result.cpuPercent) && !(result.cpuPercent > 100)
+      && isNullableQuickMetric(result.availableMB)
       && validCoverage
       && typeof result.memoryPressure === "boolean" && typeof result.cpuPressure === "boolean"
+      && (result.memoryDiagnostics === undefined || isQuickMemoryDiagnostics(result.memoryDiagnostics, result.memoryPressure, coverage))
       && Array.isArray(result.adjustments) && (coverage === undefined || result.adjustments.length <= coverage.eligible)
       && Number.isInteger(result.durationSeconds) && result.durationSeconds >= 0 && result.durationSeconds <= 45
       && result.adjustments.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
@@ -999,7 +1038,9 @@ function parseQuickRecoveryStatus(contents, acceptedOutcomes) {
 async function readQuickRestorationStatus(reportPath) {
   const contents = await readQuickWorkerFile(`${reportPath}.restore`, MAX_QUICK_OPTIMIZE_REPORT_BYTES + 1);
   if (!contents || contents.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) throw new Error("Missing or oversized quick restoration report");
-  return parseQuickRecoveryStatus(contents.toString("utf8"), ["restored", "restore-failed"]);
+  const result = parseQuickRecoveryStatus(contents.toString("utf8"), ["restored", "restore-failed"]);
+  if (result.memoryRelieved !== undefined && result.memoryRelieved !== true) throw new Error("Invalid quick restoration report");
+  return result;
 }
 
 function spawnQuickOptimizationWorker(script, reportPath) {
@@ -1079,6 +1120,7 @@ async function runQuickOptimization(operation, spawnWorker = spawnQuickOptimizat
     const result = { ...workerResult, operationId: operation.id };
     const message = QUICK_OPTIMIZE_MESSAGES.get(result.outcome);
     appendExecutionLog(status, message);
+    if (result.memoryDiagnostics) appendExecutionLog(status, ...describeQuickMemoryDiagnostics(result.memoryDiagnostics));
     const code = result.outcome === "failed" ? 1 : 0;
     if (result.restorationPending && activeOperation?.id === operation.id) {
       activeOperation = null;
@@ -1104,6 +1146,7 @@ async function runQuickOptimization(operation, spawnWorker = spawnQuickOptimizat
         const failed = restoration.outcome === "restore-failed";
         const message = failed ? "Some quick optimization adjustments could not be restored" : "Quick optimization adjustments restored";
         appendExecutionLog(status, `${failed ? "[ERR]" : "[OK]"} ${message}`);
+        if (restoration.memoryRelieved) appendExecutionLog(status, "[OK] Physical memory pressure eased and the thread priority adjustments were restored");
         finishExecutionStatus(status, failed ? 1 : status.result.exitCode, message, {
           ...status.result,
           restorationPending: false,

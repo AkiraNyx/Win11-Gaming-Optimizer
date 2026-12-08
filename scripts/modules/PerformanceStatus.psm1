@@ -6,7 +6,11 @@ $script:gpuCacheAge = [Diagnostics.Stopwatch]::new()
 
 function Initialize-PerformanceStatusNative {
     if ('Win11Optimizer.PerformanceStatusNative' -as [type]) { return }
-    Add-Type -ErrorAction Stop -TypeDefinition @'
+    Add-Type -ErrorAction Stop -TypeDefinition (Get-PerformanceStatusNativeSource)
+}
+
+function Get-PerformanceStatusNativeSource {
+    return @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -42,6 +46,12 @@ namespace Win11Optimizer {
         private static extern bool GetSystemTimes(out FileTime idle, out FileTime kernel, out FileTime user);
         [DllImport("kernel32.dll")]
         private static extern ushort GetActiveProcessorGroupCount();
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr CreateMemoryResourceNotification(int notificationType);
+        [DllImport("kernel32.dll")]
+        private static extern bool QueryMemoryResourceNotification(IntPtr notification, [MarshalAs(UnmanagedType.Bool)] out bool lowMemory);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
         [DllImport("pdh.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern uint PdhOpenQueryW(string dataSource, UIntPtr userData, out IntPtr query);
         [DllImport("pdh.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -74,27 +84,40 @@ namespace Win11Optimizer {
 
         public sealed class CounterSample {
             public double? CpuPercent, PagefilePercent, PagesPerSecond;
+            public double? CommitUsedBytes, CommitLimitBytes;
+            public double? PagesInputPerSecond, PagesOutputPerSecond;
+            public bool? LowMemory;
         }
 
         public sealed class CounterQuery : IDisposable {
-            private IntPtr query;
-            private readonly IntPtr cpu, pagefile, pages;
+            private IntPtr query, lowMemoryNotification;
+            private readonly IntPtr cpu, pagefile, pages, pagesInput, pagesOutput;
             private readonly bool singleGroup = GetActiveProcessorGroupCount() == 1;
+            private readonly bool memoryPressure;
+            private bool hasRateBaseline;
             private long previousTotal, previousIdle;
 
-            public CounterQuery() {
-                if (singleGroup) ReadCpuTime();
+            public CounterQuery(bool memoryPressure) {
+                this.memoryPressure = memoryPressure;
+                if (!memoryPressure && singleGroup) ReadCpuTime();
                 try {
+                    const int lowMemoryResourceNotification = 0;
+                    if (memoryPressure) lowMemoryNotification = CreateMemoryResourceNotification(lowMemoryResourceNotification);
                     if (PdhOpenQueryW(null, UIntPtr.Zero, out query) == 0) {
                         if (!singleGroup) cpu = AddCounter(@"\Processor Information(_Total)\% Processor Time");
-                        pagefile = AddCounter(@"\Paging File(_Total)\% Usage");
-                        pages = AddCounter(@"\Memory\Pages/sec");
-                        PdhCollectQueryData(query);
+                        if (memoryPressure) {
+                            pagesInput = AddCounter(@"\Memory\Pages Input/sec");
+                            pagesOutput = AddCounter(@"\Memory\Pages Output/sec");
+                        } else {
+                            pagefile = AddCounter(@"\Paging File(_Total)\% Usage");
+                            pages = AddCounter(@"\Memory\Pages/sec");
+                            PdhCollectQueryData(query);
+                        }
                     } else {
                         query = IntPtr.Zero;
                     }
-                    // Rate counters need two samples. Warm only once for this worker.
-                    if (singleGroup || cpu != IntPtr.Zero || pages != IntPtr.Zero) Thread.Sleep(125);
+                    // One-click optimization already waits between its two samples.
+                    if (!memoryPressure && (singleGroup || cpu != IntPtr.Zero || pages != IntPtr.Zero)) Thread.Sleep(125);
                 } catch {
                     Dispose();
                     throw;
@@ -130,12 +153,33 @@ namespace Win11Optimizer {
 
             public CounterSample Read() {
                 var result = new CounterSample();
-                if (singleGroup) result.CpuPercent = ReadCpuTime();
-                if (query != IntPtr.Zero && PdhCollectQueryData(query) == 0) {
-                    if (!singleGroup) result.CpuPercent = ReadCounter(cpu);
-                    result.PagefilePercent = ReadCounter(pagefile);
-                    result.PagesPerSecond = ReadCounter(pages);
+                if (memoryPressure) {
+                    bool lowMemory;
+                    if (lowMemoryNotification != IntPtr.Zero && QueryMemoryResourceNotification(lowMemoryNotification, out lowMemory)) {
+                        result.LowMemory = lowMemory;
+                    }
+                    try {
+                        MemorySample memory = ReadMemory();
+                        if (memory.CommitLimitBytes > 0) {
+                            result.CommitUsedBytes = memory.CommitUsedBytes;
+                            result.CommitLimitBytes = memory.CommitLimitBytes;
+                        }
+                    } catch (Win32Exception) { }
+                } else if (singleGroup) {
+                    result.CpuPercent = ReadCpuTime();
                 }
+                bool collected = query != IntPtr.Zero && PdhCollectQueryData(query) == 0;
+                if (collected && (!memoryPressure || hasRateBaseline)) {
+                    if (!singleGroup) result.CpuPercent = ReadCounter(cpu);
+                    if (memoryPressure) {
+                        result.PagesInputPerSecond = ReadCounter(pagesInput);
+                        result.PagesOutputPerSecond = ReadCounter(pagesOutput);
+                    } else {
+                        result.PagefilePercent = ReadCounter(pagefile);
+                        result.PagesPerSecond = ReadCounter(pages);
+                    }
+                }
+                hasRateBaseline = collected;
                 return result;
             }
 
@@ -143,6 +187,10 @@ namespace Win11Optimizer {
                 if (query != IntPtr.Zero) {
                     PdhCloseQuery(query);
                     query = IntPtr.Zero;
+                }
+                if (lowMemoryNotification != IntPtr.Zero) {
+                    CloseHandle(lowMemoryNotification);
+                    lowMemoryNotification = IntPtr.Zero;
                 }
             }
         }
@@ -159,13 +207,14 @@ function Get-PerformanceMemory {
 function Get-PerformanceCounters {
     if ($null -eq $script:counterQuery) {
         Initialize-PerformanceStatusNative
-        $script:counterQuery = [Win11Optimizer.PerformanceStatusNative+CounterQuery]::new()
+        $script:counterQuery = [Win11Optimizer.PerformanceStatusNative+CounterQuery]::new($false)
     }
     return $script:counterQuery.Read()
 }
 
-function Get-PerformanceCpuPercent {
-    return (Get-PerformanceCounters).CpuPercent
+function New-PerformanceMemoryPressureQuery {
+    Initialize-PerformanceStatusNative
+    return [Win11Optimizer.PerformanceStatusNative+CounterQuery]::new($true)
 }
 
 $ExecutionContext.SessionState.Module.OnRemove = {
@@ -300,4 +349,4 @@ function Get-PerformanceSnapshot {
     }
 }
 
-Export-ModuleMember -Function Get-PerformanceSnapshot, Get-PerformanceCpuPercent
+Export-ModuleMember -Function Get-PerformanceSnapshot, Get-PerformanceStatusNativeSource, New-PerformanceMemoryPressureQuery

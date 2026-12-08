@@ -65,6 +65,27 @@ Assert-Equal $snapshots.refreshed.gpu.usagePercent 0 "Real zero readings must re
 Assert-Equal $snapshots.noGpu.gpu $null "No NVIDIA telemetry must yield a valid snapshot with a null GPU"
 Assert-Equal $snapshots.gpuCalls 3 "GPU polling must have one initial and two forced queries"
 
+$pressureQuery = New-PerformanceMemoryPressureQuery
+try {
+    $first = $pressureQuery.Read()
+    Assert-Equal $first.PagesInputPerSecond $null "Page input must remain unknown until the second collection"
+    Assert-Equal $first.PagesOutputPerSecond $null "Page output must remain unknown until the second collection"
+    if (($null -eq $first.CommitUsedBytes) -xor ($null -eq $first.CommitLimitBytes)) {
+        throw 'System commit charge and limit must come from the same native snapshot'
+    }
+    Start-Sleep -Milliseconds 125
+    $second = $pressureQuery.Read()
+    if (($null -ne $second.PagesInputPerSecond -and $second.PagesInputPerSecond -lt 0) -or
+        ($null -ne $second.PagesOutputPerSecond -and $second.PagesOutputPerSecond -lt 0)) {
+        throw 'Quick memory telemetry returned a negative page rate'
+    }
+} finally {
+    $pressureQuery.Dispose()
+}
+$closed = $pressureQuery.Read()
+Assert-Equal $closed.LowMemory $null "Disposal must release the native memory notification"
+Assert-Equal $closed.PagesInputPerSecond $null "Disposal must release the performance query"
+
 $workerPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\performance-monitor.ps1'
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
