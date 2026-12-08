@@ -156,6 +156,7 @@ async function runNoticeChecks(page) {
     return route.fulfill({ json: {
       outcome: test.outcome,
       ...(test.reason ? { reason: test.reason, coverage: { scanned: 396, protected: 362, eligible: 2 } } : {}),
+      ...(test.mode ? { mode: test.mode } : {}),
       cpuPercent: applied ? 88 : null,
       availableMB: applied ? 1900 : null,
       memoryPressure: applied,
@@ -259,7 +260,7 @@ async function runNoticeChecks(page) {
     assert.equal(await logTrigger.evaluate(node => node === document.activeElement), true);
     test = { outcome: 'failed', reason: 'independent-worker-unavailable' };
     await quick.click();
-    await notice.getByText('当前启动环境无法让恢复工作进程独立运行。请关闭优化器，再从 Windows 文件资源管理器重新打开。', { exact: true }).waitFor();
+    await notice.getByText('当前启动环境无法让恢复工作进程独立运行。', { exact: true }).waitFor();
     assert.equal(await logTrigger.isVisible(), true);
     await notice.locator('summary').press('Enter');
     await notice.getByText('扫描进程', { exact: true }).waitFor();
@@ -281,6 +282,16 @@ async function runNoticeChecks(page) {
     await quick.click();
     await notice.getByText('无法确认一键优化的恢复结果。', { exact: true }).waitFor();
     assert.equal(await quick.getAttribute('aria-busy'), 'false');
+
+    failedWithLease = false;
+    restoreOutcome = 'restoring';
+    test = { outcome: 'applied', mode: 'recoverable' };
+    await quick.click();
+    await notice.getByText('已临时调整 1 个后台进程，最多 45 秒。应用回到可见窗口或优化器正常关闭时会提前尝试恢复。异常结束后，下次启动会尝试恢复。', { exact: true }).waitFor();
+    assert.equal(await quick.getAttribute('aria-busy'), 'true');
+    restoreOutcome = 'restored';
+    await notice.getByText('一键优化的临时调整均已恢复。', { exact: true }).waitFor();
+    assert.equal(await quick.getAttribute('aria-busy'), 'false');
     await page.getByRole('button', { name: '切换日间主题' }).click();
   } finally {
     await page.unroute(quickPath, quickFixture);
@@ -289,6 +300,49 @@ async function runNoticeChecks(page) {
     await page.setViewportSize(viewport);
   }
   // Drop this fixture's last alert before the other workflows inspect global feedback.
+  await page.reload();
+  await page.getByRole('navigation', { name: '系统优化' }).getByRole('button', { name: 'Windows 更新', exact: true }).click();
+  await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
+}
+
+async function runStartupRestorationChecks(page, setRestoration) {
+  const entry = { name: 'TestRecoveredProcess', pid: 642 };
+  const cases = [
+    { outcome: 'restored', tone: 'success', message: '已恢复上次调度留下的临时调整。' },
+    { outcome: 'restore-failed', tone: 'danger', message: '上次调度的临时调整未能全部恢复。' },
+    { outcome: 'deferred', tone: 'warning', message: '上次调度的临时调整仍在等待恢复。' },
+  ];
+  const quickPath = '**/api/quick-optimize';
+  const pendingFixture = route => route.fulfill({ json: {
+    outcome: 'failed', reason: 'pending-restoration', cpuPercent: null, availableMB: null,
+    memoryPressure: false, cpuPressure: false, adjustments: [], durationSeconds: 0,
+  } });
+  await page.route(quickPath, pendingFixture);
+  try {
+    for (const { outcome, tone, message } of cases) {
+      setRestoration({ outcome, remaining: outcome === 'restore-failed' ? [entry] : [] });
+      await page.reload();
+      const notice = page.locator(`.optimizer-app-notice[data-slot="alert"][data-tone="${tone}"]`).filter({ hasText: message });
+      await notice.getByText(message, { exact: true }).waitFor();
+      assert.equal(await notice.getByRole('button', { name: '查看运行日志', exact: true }).count(), outcome === 'restored' ? 0 : 1);
+      if (outcome === 'restore-failed') {
+        await notice.locator('summary').press('Enter');
+        await notice.getByRole('list', { name: '尚未确认恢复的进程' }).getByText('TestRecoveredProcess（PID 642）', { exact: true }).waitFor();
+        const quick = page.locator('.optimizer-header').getByRole('button', { name: '一键优化', exact: true });
+        await quick.click();
+        const blockedNotice = page.locator('.optimizer-app-notice[data-slot="alert"][data-tone="danger"]')
+          .filter({ hasText: '上次调度的恢复尚未完成' });
+        await blockedNotice.getByText('上次调度的恢复尚未完成，已暂停新的临时调整。', { exact: true }).waitFor();
+        const blockedDetails = blockedNotice.locator('details');
+        if (await blockedDetails.getAttribute('open') === null) await blockedDetails.locator('summary').press('Enter');
+        await blockedNotice.getByRole('list', { name: '尚未确认恢复的进程' }).getByText('TestRecoveredProcess（PID 642）', { exact: true }).waitFor();
+        assert.equal(await quick.getAttribute('aria-busy'), 'false');
+      }
+    }
+  } finally {
+    setRestoration(undefined);
+    await page.unroute(quickPath, pendingFixture);
+  }
   await page.reload();
   await page.getByRole('navigation', { name: '系统优化' }).getByRole('button', { name: 'Windows 更新', exact: true }).click();
   await page.getByRole('heading', { name: 'Windows 更新', exact: true }).waitFor();
@@ -333,7 +387,7 @@ async function assertExit(page, label) {
     page.setDefaultTimeout(15000);
     const errors = [], failedAssets = [], writes = [];
     const performanceTraffic = { manualRequests: 0, automaticDuringManual: 0, releaseManual: null };
-    let currentPerformance = performanceSample;
+    let currentPerformance = performanceSample, quickRestoration;
     let operationId, running = false, mutationsEnabled = true, failStatus = false, statusRequests = 0;
     page.on('pageerror', error => errors.push(error.message));
     page.on('response', response => { if (response.status() >= 400 && !response.url().includes('/api/')) failedAssets.push(response.url()); });
@@ -343,7 +397,7 @@ async function assertExit(page, label) {
       if (req.method() !== 'GET' && url.pathname !== '/api/performance/refresh') writes.push(url.pathname);
       switch (url.pathname) {
         case '/api/hardware': data = { hasSSD: true, hasHDD: false, ramGB: 32, cpuCores: 16, cpuName: 'Test processor · 16 cores', gpuName: 'Test graphics adapter', gpuBrand: 'Unknown' }; break;
-        case '/api/runtime': data = { state: 'ready', administrator: true, secureRuntime: true, supportedWindows11: true, mutationsEnabled, packageVersion, windows: { caption: 'Windows 11 Pro', version: '10.0', buildNumber: '26100' } }; break;
+        case '/api/runtime': data = { state: 'ready', administrator: true, secureRuntime: true, supportedWindows11: true, mutationsEnabled, packageVersion, windows: { caption: 'Windows 11 Pro', version: '10.0', buildNumber: '26100' }, quickRestoration }; break;
         case '/api/status/all':
           statusRequests++;
           if (failStatus) { await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Simulated status failure' }) }); return; }
@@ -376,6 +430,7 @@ async function assertExit(page, label) {
     await runDashboardChecks(page, performanceTraffic);
     console.log('Dashboard passed: independent keyboard navigation, 1600–1920 px layout, day/night, 390 px scroll, manual refresh pauses automatic polling');
     await runNoticeChecks(page);
+    await runStartupRestorationChecks(page, result => { quickRestoration = result; });
     console.log('Notices passed: quick optimization tones, Arinox colors, wide alignment, disclosure, and log focus return');
     if (!process.env.ARINOX_NEW_ONLY) {
     const metrics = () => page.evaluate(() => ({ overflow: document.documentElement.scrollWidth > innerWidth, background: getComputedStyle(document.querySelector('.optimizer-theme')).backgroundColor, radius: getComputedStyle(document.querySelector('.ax-button')).borderRadius, font: getComputedStyle(document.querySelector('h1')).fontFamily }));

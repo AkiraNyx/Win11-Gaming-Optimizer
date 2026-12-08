@@ -43,6 +43,7 @@ const MAX_PROCESS_OUTPUT_BYTES = 5 * 1024 * 1024;
 const DEFAULT_POWERSHELL_TIMEOUT_MS = 10 * 60 * 1000;
 const OPTIMIZE_TIMEOUT_MS = 30 * 60 * 1000;
 const QUICK_OPTIMIZE_REPORT_TIMEOUT_MS = 20_000;
+const QUICK_RESTORE_ON_CLOSE_TIMEOUT_MS = 5_000;
 const MAX_QUICK_OPTIMIZE_REPORT_BYTES = 1024 * 1024;
 const PROCESS_TREE_KILL_TIMEOUT_MS = 5_000;
 const SNAPSHOT_PRESETS = new Set(["current", "conservative", "balanced", "extreme", "custom"]);
@@ -731,6 +732,7 @@ function getRuntimePayload() {
     mutationsEnabled: mutationsEnabled(),
     packageVersion: PACKAGE_VERSION,
     windows: runtimeState.windows,
+    ...(runtimeState.quickRestoration ? { quickRestoration: runtimeState.quickRestoration } : {}),
     ...(runtimeState.error ? { error: runtimeState.error } : {}),
   };
 }
@@ -754,6 +756,7 @@ function initializeRuntime(options = {}) {
     const windows = detected.operatingSystem ? normalizeWindowsInfo(detected.operatingSystem) : null;
     const supportedWindows11 = detected.operatingSystem ? isWindows11Workstation(detected.operatingSystem) : false;
     let secureRuntime = false;
+    let quickRestoration = null;
     runtimeState = {
       ...runtimeState,
       administrator: detected.administrator === true,
@@ -773,6 +776,7 @@ function initializeRuntime(options = {}) {
         detected.administrator === true,
       );
       secureRuntime = true;
+      if (supportedWindows11) quickRestoration = await recoverQuickOptimizationAtStartup();
     } else {
       await fs.promises.mkdir(CONFIG_DIR, { recursive: true });
     }
@@ -783,6 +787,7 @@ function initializeRuntime(options = {}) {
       secureRuntime,
       supportedWindows11,
       windows,
+      quickRestoration,
       error: null,
     };
     return getRuntimePayload();
@@ -834,6 +839,36 @@ function runSingleFlight(key, task) {
 
 function runPS(script, args = [], timeoutMs) {
   return runPowerShell(buildScriptCommand(script, args), timeoutMs);
+}
+
+async function recoverQuickOptimizationAtStartup() {
+  try {
+    const entries = await fs.promises.readdir(CONFIG_DIR, { withFileTypes: true });
+    if (!entries.some((entry) => entry.isFile() && /^quick-optimization-[0-9a-f-]{36}\.json\.recovery$/i.test(entry.name))) return null;
+    const result = await runPS(path.join(SCRIPTS_DIR, "quick-optimize.ps1"), ["-RecoverOnly"], 20_000);
+    if (result.stderr.trim()) console.error("[quick-optimize recovery]", result.stderr.trim());
+    if (result.code !== 0 || result.stdout.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) {
+      throw new Error("The recovery worker did not return a valid status");
+    }
+    const status = parseQuickRecoveryStatus(result.stdout, ["restored", "restore-failed", "nothing-to-restore", "deferred"]);
+    if (status.outcome === "nothing-to-restore") return null;
+    // Retain the startup report in the same log surface as interactive quick optimization.
+    const operation = beginOperation("quick-optimize", "Checking pending quick optimization restoration...");
+    if (operation) {
+      if (result.stderr.trim()) appendLog(`[ERR] ${result.stderr.trim().slice(0, 4096)}`);
+      const failed = status.outcome === "restore-failed";
+      finishOperation(operation, failed ? 1 : 0, `Startup restoration: ${status.outcome}`);
+    }
+    return status;
+  } catch (error) {
+    console.error("[quick-optimize recovery]", error);
+    const operation = beginOperation("quick-optimize", "Checking pending quick optimization restoration...");
+    if (operation) {
+      appendLog(`[ERR] ${error.message}`);
+      finishOperation(operation, 1, "Startup restoration could not be verified");
+    }
+    return { outcome: "restore-failed", remaining: [] };
+  }
 }
 
 const QUICK_OPTIMIZE_MESSAGES = new Map([
@@ -890,7 +925,8 @@ function parseQuickOptimizationResult(contents) {
       && [coverage.scanned, coverage.protected, coverage.eligible].every((value) => Number.isSafeInteger(value) && value >= 0)
       && coverage.protected + coverage.eligible <= coverage.scanned);
     if (QUICK_OPTIMIZE_MESSAGES.has(result?.outcome)
-      && (result.reason === undefined || (result.outcome === "failed" && result.reason === "independent-worker-unavailable"))
+      && (result.reason === undefined || (result.outcome === "failed" && ["independent-worker-unavailable", "pending-restoration"].includes(result.reason)))
+      && (result.mode === undefined || result.mode === "recoverable")
       && validMetric(result.cpuPercent) && !(result.cpuPercent > 100)
       && validMetric(result.availableMB)
       && validCoverage
@@ -935,15 +971,19 @@ async function cancelQuickOptimizationBeforeApply(reportPath) {
   }
 }
 
-async function readQuickRestorationStatus(reportPath) {
-  const contents = await readQuickWorkerFile(`${reportPath}.restore`, MAX_QUICK_OPTIMIZE_REPORT_BYTES + 1);
-  if (!contents || contents.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) throw new Error("Missing or oversized quick restoration report");
-  const result = JSON.parse(contents.toString("utf8"));
-  if (!(["restored", "restore-failed"].includes(result?.outcome)) || !Array.isArray(result.remaining)
-    || (result.outcome === "restored" && result.remaining.length !== 0)
+function parseQuickRecoveryStatus(contents, acceptedOutcomes) {
+  const result = JSON.parse(contents);
+  if (!acceptedOutcomes.includes(result?.outcome) || !Array.isArray(result.remaining)
+    || (result.outcome !== "restore-failed" && result.remaining.length !== 0)
     || !result.remaining.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
       && Number.isSafeInteger(entry.pid) && entry.pid > 0)) throw new Error("Invalid quick restoration report");
   return result;
+}
+
+async function readQuickRestorationStatus(reportPath) {
+  const contents = await readQuickWorkerFile(`${reportPath}.restore`, MAX_QUICK_OPTIMIZE_REPORT_BYTES + 1);
+  if (!contents || contents.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) throw new Error("Missing or oversized quick restoration report");
+  return parseQuickRecoveryStatus(contents.toString("utf8"), ["restored", "restore-failed"]);
 }
 
 function spawnQuickOptimizationWorker(script, reportPath) {
@@ -971,7 +1011,7 @@ async function runQuickOptimization(operation) {
   const reportPath = path.join(CONFIG_DIR, `quick-optimization-${operation.id}.json`);
   const diagnosticPath = `${reportPath}.log`;
   const child = spawnQuickOptimizationWorker(script, reportPath);
-  const worker = { reported: false, operationId: operation.id, restoration: null, adjustments: [] };
+  const worker = { reportPath, reported: false, operationId: operation.id, restoration: null, adjustments: [] };
   quickOptimizationWorker = worker;
   latestQuickRestoration = worker;
   const closed = new Promise((resolve) => child.once("close", resolve));
@@ -1024,7 +1064,7 @@ async function runQuickOptimization(operation) {
         memoryPressure: false, adjustments: [], durationSeconds: 0 });
     }
   })().finally(recordDiagnostics);
-  void Promise.allSettled([report, closed]).then(async () => {
+  worker.completed = Promise.allSettled([report, closed]).then(async () => {
     try {
       await recordDiagnostics();
       if (worker.restoration) {
@@ -1035,7 +1075,7 @@ async function runQuickOptimization(operation) {
           worker.restoration = { outcome: "restore-failed", remaining: worker.adjustments.map(({ name, pid }) => ({ name, pid })) };
         }
       }
-      await Promise.allSettled(["", ".tmp", ".log", ".gate", ".active", ".active.tmp", ".restore", ".restore.tmp"]
+      await Promise.allSettled(["", ".tmp", ".log", ".gate", ".active", ".active.tmp", ".restore", ".restore.tmp", ".release"]
         .filter((suffix) => suffix !== ".gate" || !keepCancellationGate)
         .map((suffix) => fs.promises.unlink(reportPath + suffix)));
     } finally {
@@ -1044,6 +1084,21 @@ async function runQuickOptimization(operation) {
   });
   child.unref();
   return report;
+}
+
+async function requestQuickRestoration(worker, timeoutMs = QUICK_RESTORE_ON_CLOSE_TIMEOUT_MS) {
+  if (!worker) return;
+  let timer;
+  try {
+    const request = fs.promises.writeFile(`${worker.reportPath}.release`, "release", { encoding: "ascii", flag: "wx" })
+      .catch((error) => { if (error.code !== "EEXIST") console.error("[quick-optimize release]", error); });
+    await Promise.race([
+      Promise.all([request, worker.completed]),
+      new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function spawnPerformanceWorker() {
@@ -1613,7 +1668,8 @@ function createCloseHandler(server, monitor) {
         server.close((error) => error ? reject(error) : resolve());
       })
       : Promise.resolve();
-    closePromise = Promise.all([closeServer, closeMonitor, terminateAllPowerShellTrees()]).then(() => undefined);
+    closePromise = Promise.all([closeServer, closeMonitor, terminateAllPowerShellTrees(), requestQuickRestoration(quickOptimizationWorker)])
+      .then(() => undefined);
     return closePromise;
   };
 }
@@ -1729,6 +1785,8 @@ module.exports = {
   getRestoreAvailability,
   readQuickOptimizationResult,
   readQuickRestorationStatus,
+  recoverQuickOptimizationAtStartup,
+  requestQuickRestoration,
   retryRuntimeInitialization,
   STOP_MEM_REDUCT_COMMAND,
   spawnQuickOptimizationWorker,

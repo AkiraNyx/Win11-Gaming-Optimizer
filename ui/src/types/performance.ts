@@ -1,6 +1,7 @@
 export interface QuickOptimizationResult {
   outcome: "applied" | "no-pressure" | "no-eligible-process" | "sample-unavailable" | "failed";
-  reason?: "independent-worker-unavailable";
+  reason?: "independent-worker-unavailable" | "pending-restoration";
+  mode?: "recoverable";
   cpuPercent: number | null;
   availableMB: number | null;
   memoryPressure: boolean;
@@ -14,6 +15,11 @@ export interface QuickOptimizationResult {
 export interface QuickOptimizationRestoreStatus {
   outcome: "restoring" | "restored" | "restore-failed";
   remaining: Array<{ name: string; pid: number }>;
+}
+
+export interface QuickOptimizationStartupRestoration {
+  outcome: "restored" | "restore-failed" | "deferred";
+  remaining: QuickOptimizationRestoreStatus["remaining"];
 }
 
 export type QuickOptimizationRestoration = QuickOptimizationRestoreStatus | { outcome: "unknown"; remaining: [] };

@@ -399,7 +399,7 @@ export default function Home() {
             </div>
           </div>
         </div>
-        <QuickOptimizationStatus state={quickOptimization} onShowLog={openRuntimeLog} />
+        <QuickOptimizationStatus state={quickOptimization} startupRestoration={runtimeCapabilities?.quickRestoration} onShowLog={openRuntimeLog} />
         <AnimatedCollapse open={interactionBusy}>
         {interactionBusy ? (
           <Alert className="optimizer-app-notice" role="status" aria-live="polite" icon={<Loader2 className="animate-spin" />}>

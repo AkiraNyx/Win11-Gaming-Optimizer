@@ -576,6 +576,12 @@ test("quick optimization reads only the published result and rejects invalid, mi
   const denied = { ...result, outcome: "failed", reason: "independent-worker-unavailable", adjustments: [], durationSeconds: 0 };
   fs.writeFileSync(reportPath, JSON.stringify(denied));
   assert.deepEqual(await readQuickOptimizationResult(child, reportPath), denied);
+  const recoverable = { ...result, mode: "recoverable" };
+  fs.writeFileSync(reportPath, JSON.stringify(recoverable));
+  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), recoverable);
+  const pending = { ...denied, reason: "pending-restoration" };
+  fs.writeFileSync(reportPath, JSON.stringify(pending));
+  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), pending);
   fs.writeFileSync(reportPath, JSON.stringify({ ...result, reason: denied.reason }));
   await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
   fs.writeFileSync(reportPath, JSON.stringify({ ...result, adjustments: [] }));
@@ -587,6 +593,52 @@ test("quick optimization reads only the published result and rejects invalid, mi
   fs.unlinkSync(reportPath);
   child.exitCode = 1;
   await assert.rejects(readQuickOptimizationResult(child, reportPath), /exited without a report/);
+});
+
+test("orderly server shutdown requests quick restoration and waits only a bounded time", async (context) => {
+  const { requestQuickRestoration } = require("./server");
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-release-"));
+  context.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const reportPath = path.join(fixture, "result.json");
+  let finish;
+  const completed = new Promise((resolve) => { finish = resolve; });
+  let closed = false;
+  const shutdown = requestQuickRestoration({ reportPath, completed }, 2_000).then(() => { closed = true; });
+  const marker = `${reportPath}.release`;
+  const deadline = performance.now() + 1_000;
+  let signal = "";
+  while (signal !== "release" && performance.now() < deadline) {
+    if (fs.existsSync(marker)) signal = await fs.promises.readFile(marker, "ascii");
+    if (signal !== "release") await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(signal, "release");
+  assert.equal(closed, false);
+  finish();
+  await shutdown;
+
+  await requestQuickRestoration({ reportPath, completed: new Promise(() => {}) }, 20);
+  assert.equal(fs.readFileSync(marker, "ascii"), "release");
+});
+
+test("startup quick recovery reports an unreadable journal and preserves it", async (context) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-startup-recovery-"));
+  context.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, ["-e", `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const app = require('./server');
+    (async () => {
+      const directory = process.argv[1];
+      await app.initializeRuntime({ dataDirectory: directory });
+      assert.equal(await app.recoverQuickOptimizationAtStartup(), null);
+      const file = path.join(directory, 'quick-optimization-00000000-0000-4000-8000-000000000001.json.recovery');
+      fs.writeFileSync(file, 'invalid recovery journal');
+      assert.deepEqual(await app.recoverQuickOptimizationAtStartup(), { outcome: 'restore-failed', remaining: [] });
+      assert.equal(fs.readFileSync(file, 'utf8'), 'invalid recovery journal');
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `, fixture], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true, timeout: 15_000 });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
 });
 
 test("PowerShell descendant cleanup baseline", { timeout: 25_000 }, async () => {

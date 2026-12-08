@@ -95,33 +95,6 @@ try {
 }
 
 Initialize-QuickOptimizationNative
-$launchProbe = Join-Path ([IO.Path]::GetTempPath()) ('win11opt-restoration-probe-' + [Guid]::NewGuid().ToString('N') + '.txt')
-try {
-    $probeCommand = "[IO.File]::WriteAllText('" + $launchProbe.Replace("'", "''") + "', 'completed')"
-    $encodedProbe = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probeCommand))
-    $alreadyIndependent = [Win11Optimizer.QuickNative]::CanRestoreAfterOwnerExit()
-    $launchDenied = $false
-    try {
-        [Win11Optimizer.QuickNative]::RunIndependentRestorationWorker($encodedProbe)
-    } catch {
-        $reason = $_.Exception.GetBaseException()
-        if ($alreadyIndependent -or !(
-            $reason.Message -eq 'Windows kept the restoration worker in a job.' -or
-            ($reason -is [System.ComponentModel.Win32Exception] -and $reason.NativeErrorCode -eq 5)
-        )) { throw }
-        $launchDenied = $true
-    }
-    if ($launchDenied) {
-        Assert-That (![IO.File]::Exists($launchProbe)) 'A restoration worker still subject to job policy must not execute'
-        Write-Output 'Independent restoration worker was refused before executing the fixture.'
-    } else {
-        Assert-That ([IO.File]::Exists($launchProbe) -and [IO.File]::ReadAllText($launchProbe) -eq 'completed') 'The detached restoration worker must execute and finish before the launcher returns'
-        Write-Output 'Independent restoration worker executed and finished the fixture.'
-    }
-} finally {
-    if ([IO.File]::Exists($launchProbe)) { [IO.File]::Delete($launchProbe) }
-}
-
 $self = [Diagnostics.Process]::GetCurrentProcess()
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
@@ -159,9 +132,25 @@ try {
             $target.Apply($true, [int[]]@($threadId), [Action]{ throw 'fixture denied before mutation' })
         } catch { $cancelledBeforeWrite = $_.Exception.Message -like '*fixture denied before mutation*' }
         Assert-That ($cancelledBeforeWrite -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Without an apply gate the native callback must reject before changing the test process'
+        $journalRejected = $false
+        try {
+            $target.Apply($true, [int[]]@($threadId), [Action]{ }, [Action[int, long]]{ throw 'fixture could not preserve preimage' })
+        } catch { $journalRejected = $_.Exception.Message -like '*fixture could not preserve preimage*' }
+        Assert-That ($journalRejected -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Journal failure must prevent the native setter'
     }
     $baselineChild = Get-NewChildSchedulingBaseline
-    $target.Apply($true, [int[]]@($threadId))
+    $records = [Collections.Generic.List[object]]::new()
+    $gateEvents = [Collections.Generic.List[object]]::new()
+    $target.Apply($true, [int[]]@($threadId), [Action]{ $gateEvents.Add($true) }, [Action[int, long]]{
+        param($recordedThread, $recordedCreation)
+        Assert-That ($gateEvents.Count -eq ($records.Count + 1)) 'The gate must run before recording each setter'
+        if ($recordedThread -eq 0) {
+            Assert-That ($recordedCreation -eq 0 -and $target.IsCpuSystemManaged()) 'CPU must be journaled while it is still system-managed'
+        } else {
+            Assert-That ($recordedThread -eq $threadId -and $recordedCreation -gt 0 -and $target.ReadThreadMemoryPriority($threadId) -eq 5) 'Memory must be journaled with the original live thread identity and priority'
+        }
+        $records.Add([pscustomobject]@{ ThreadId = $recordedThread; ThreadCreation = $recordedCreation })
+    })
     $expectedMemory = if ($target.MemoryApplied) { 4 } else { $originalMemory }
     $expectedCpuManaged = $originalCpuManaged -and !$target.CpuApplied
     Assert-That (!$target.CpuApplied -or $originalCpuManaged) 'CPU scheduling must preserve an existing policy'
@@ -173,7 +162,22 @@ try {
     }
     $adjustedChild = Get-NewChildSchedulingBaseline
     Assert-That ($adjustedChild.CpuSystemManaged -eq $baselineChild.CpuSystemManaged -and $adjustedChild.MemoryPriority -eq $baselineChild.MemoryPriority) 'New children must not inherit the temporary adjustments'
-    Assert-That ($target.Restore() -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Both original values must be restored'
+    $processCreatedAt = $self.StartTime.ToFileTimeUtc()
+    foreach ($record in $records) {
+        Assert-That ([Win11Optimizer.QuickNative]::RecoverAdjustment($self.Id, ($processCreatedAt - 1), $sid, $record.ThreadId, $record.ThreadCreation)) 'A reused process identity must be skipped'
+        if ($record.ThreadId -ne 0) {
+            Assert-That ([Win11Optimizer.QuickNative]::RecoverAdjustment($self.Id, $processCreatedAt, $sid, $record.ThreadId, ($record.ThreadCreation - 1))) 'A reused thread identity must be skipped'
+        }
+    }
+    Assert-That ($target.ReadThreadMemoryPriority($threadId) -eq $expectedMemory -and $target.IsCpuSystemManaged() -eq $expectedCpuManaged) 'Recovery must not change a target from a different lifetime'
+    $otherSid = if ($sid -eq 'S-1-5-18') { 'S-1-5-19' } else { 'S-1-5-18' }
+    Assert-That (![Win11Optimizer.QuickNative]::RecoverAdjustment($self.Id, $processCreatedAt, $otherSid, 0, 0)) 'Recovery must reject a different user SID'
+    foreach ($record in $records) {
+        Assert-That ([Win11Optimizer.QuickNative]::RecoverAdjustment($self.Id, $processCreatedAt, $sid, $record.ThreadId, $record.ThreadCreation)) 'Recovery must restore the exact recorded live target'
+        Assert-That ([Win11Optimizer.QuickNative]::RecoverAdjustment($self.Id, $processCreatedAt, $sid, $record.ThreadId, $record.ThreadCreation)) 'Repeating recovery must be safe'
+    }
+    Assert-That ($target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Crash recovery must restore both original values'
+    Assert-That ($target.Restore()) 'Live cleanup must tolerate changes already recovered'
     Write-Output "Native scheduling verified (client=$isClient, CPU adjusted=$($target.CpuApplied), memory adjusted=$($target.MemoryApplied))"
 } finally {
     foreach ($child in $children) {

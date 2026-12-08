@@ -1,5 +1,10 @@
 #Requires -Version 5.1
-param([Parameter(Mandatory)][int]$OwnerProcessId, [string]$ReportPath, [switch]$IndependentRetry)
+[CmdletBinding(DefaultParameterSetName='Optimize')]
+param(
+    [Parameter(Mandatory, ParameterSetName='Optimize')][int]$OwnerProcessId,
+    [Parameter(ParameterSetName='Optimize')][string]$ReportPath,
+    [Parameter(Mandatory, ParameterSetName='Recovery')][switch]$RecoverOnly
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -20,7 +25,13 @@ $mutex = $null
 $locked = $false
 $reported = $false
 $mutationAuthorized = $false
-$delegated = $false
+$recoveryStatus = [ordered]@{ outcome = 'restore-failed'; remaining = @() }
+$recoveryPath = $null
+$recoveryRows = @()
+$reportNamePattern = '^quick-optimization-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$'
+$maximumJournalBytes = 1MB
+$requestedReportPath = $ReportPath
+$ReportPath = ''
 
 function Write-QuickReportFile([string]$Path, $Value) {
     [IO.File]::WriteAllText("$Path.tmp", ($Value | ConvertTo-Json -Depth 4 -Compress))
@@ -41,6 +52,108 @@ function Write-QuickDiagnostic([string]$Message) {
     catch [System.UnauthorizedAccessException] { }
 }
 
+function Get-QuickDataDirectory {
+    if ([string]::IsNullOrEmpty($env:WIN11OPTIMIZER_DATA_DIR) -or ![IO.Path]::IsPathRooted($env:WIN11OPTIMIZER_DATA_DIR)) {
+        throw 'Win11 Optimizer protected data directory is required'
+    }
+    $directory = [IO.DirectoryInfo]::new($env:WIN11OPTIMIZER_DATA_DIR)
+    if (!$directory.Exists -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Win11 Optimizer protected data directory could not be verified'
+    }
+    return $directory.FullName.TrimEnd('\')
+}
+
+function Write-QuickRecoveryJournal([string]$Path, [string]$UserSid, [int]$SessionId, [object[]]$Rows) {
+    if ($Rows.Count -eq 0) {
+        [IO.File]::Delete($Path)
+        return
+    }
+    $json = [ordered]@{ schemaVersion = 1; userSid = $UserSid; sessionId = $SessionId; rows = $Rows } | ConvertTo-Json -Depth 4 -Compress
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
+    if ($bytes.Length -gt $maximumJournalBytes) { throw 'Quick optimization recovery journal exceeds its limit' }
+    $temporary = "$Path.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $stream = [IO.FileStream]::new($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+            [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+
+        # A setter may run only after its complete preimage is committed to the journal.
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($temporary, $Path) }
+    } finally {
+        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+}
+
+function Read-QuickRecoveryJournal([IO.FileInfo]$File) {
+    if (($File.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $File.Length -le 0 -or $File.Length -gt $maximumJournalBytes) {
+        throw 'Invalid quick optimization recovery file'
+    }
+    $data = [IO.File]::ReadAllText($File.FullName, [Text.UTF8Encoding]::new($false, $true)) | ConvertFrom-Json -ErrorAction Stop
+    if ($data -isnot [pscustomobject] -or $data.schemaVersion -isnot [int] -or $data.schemaVersion -ne 1 -or
+        $data.userSid -isnot [string] -or $data.userSid -notmatch '^S-1-\d+(?:-\d+)+$' -or
+        $data.sessionId -isnot [int] -or $data.sessionId -le 0 -or $data.rows -isnot [array] -or $data.rows.Count -eq 0) {
+        throw 'Invalid quick optimization recovery journal'
+    }
+    return $data
+}
+
+function Assert-QuickRecoveryRow($Row) {
+    $processCreated = [long]0
+    $threadCreated = [long]0
+    if ($Row -isnot [pscustomobject] -or $Row.pid -isnot [int] -or $Row.pid -le 0 -or
+        $Row.tid -isnot [int] -or $Row.tid -lt 0 -or $Row.processCreatedAt -isnot [string] -or
+        $Row.processCreatedAt -notmatch '^\d{1,19}$' -or ![long]::TryParse($Row.processCreatedAt, [ref]$processCreated) -or $processCreated -le 0 -or
+        $Row.threadCreatedAt -isnot [string] -or $Row.threadCreatedAt -notmatch '^\d{1,19}$' -or
+        ![long]::TryParse($Row.threadCreatedAt, [ref]$threadCreated) -or
+        ($Row.tid -eq 0 -and $threadCreated -ne 0) -or ($Row.tid -ne 0 -and $threadCreated -le 0) -or
+        $Row.name -isnot [string] -or [string]::IsNullOrWhiteSpace($Row.name)) {
+        throw 'Invalid process or thread identity in quick optimization recovery journal'
+    }
+}
+
+function Invoke-QuickRecovery([string]$Directory, [string]$UserSid, [int]$SessionId) {
+    $found = $false
+    $failed = $false
+    $remaining = [Collections.Generic.List[object]]::new()
+    $pending = @(Get-ChildItem -LiteralPath $Directory -Filter 'quick-optimization-*.json.recovery' -Force -File -ErrorAction Stop)
+    foreach ($file in @($pending | Sort-Object LastWriteTimeUtc -Descending)) {
+        if ($file.Name -notmatch ($reportNamePattern.TrimEnd('$') + '\.recovery$')) { continue }
+        try {
+            $data = Read-QuickRecoveryJournal $file
+            if ($data.userSid -ne $UserSid -or $data.sessionId -ne $SessionId) { continue }
+            $found = $true
+            # Validate the complete input before attempting any native restoration from it.
+            foreach ($row in $data.rows) { Assert-QuickRecoveryRow $row }
+            $unrestored = [Collections.Generic.List[object]]::new()
+            for ($i = $data.rows.Count - 1; $i -ge 0; $i--) {
+                $row = $data.rows[$i]
+                try {
+                    if ([Win11Optimizer.QuickNative]::RecoverAdjustment($row.pid, [long]$row.processCreatedAt, $UserSid, $row.tid, [long]$row.threadCreatedAt)) { continue }
+                    Write-QuickDiagnostic "Unable to verify restoration of PID $($row.pid)."
+                } catch { Write-QuickDiagnostic "Unable to recover PID $($row.pid): $($_.Exception.Message)" }
+                $unrestored.Add($row)
+                $remaining.Add([ordered]@{ name = $row.name; pid = $row.pid })
+            }
+            Write-QuickRecoveryJournal $file.FullName $UserSid $SessionId $unrestored.ToArray()
+        } catch {
+            $failed = $true
+            Write-QuickDiagnostic "Unable to process recovery journal $($file.Name): $($_.Exception.Message)"
+        }
+    }
+    return [ordered]@{
+        outcome = if ($failed -or $remaining.Count -gt 0) { 'restore-failed' } elseif ($found) { 'restored' } else { 'nothing-to-restore' }
+        remaining = @($remaining | Sort-Object { $_.pid } -Unique)
+    }
+}
+
+function Test-QuickReleaseRequested {
+    return $owner.HasExited -or ($ReportPath -and [IO.File]::Exists("$ReportPath.release"))
+}
+
 function Get-QuickActiveProtection($Processes, $Windows, $Audio) {
     Get-QuickOptimizationProtection $Processes (@($Windows) + @($Audio)) @($OwnerProcessId, $PID)
 }
@@ -49,6 +162,13 @@ function Restore-QuickTarget([int]$Index) {
     $entry = $targets[$Index]
     try {
         if (!$entry.Target.Restore()) { return }
+        if ($recoveryPath -and $script:recoveryRows.Count -gt 0) {
+            $rows = @($script:recoveryRows | Where-Object { $_.pid -ne $entry.Id -or $_.processCreatedAt -ne [string]$entry.CreatedAt })
+            if ($rows.Count -ne $script:recoveryRows.Count) {
+                Write-QuickRecoveryJournal $recoveryPath $userSid $session $rows
+                $script:recoveryRows = $rows
+            }
+        }
         $entry.Target.Dispose()
         $targets.RemoveAt($Index)
     } catch { $entry.RestoreError = $_.Exception.Message }
@@ -86,20 +206,42 @@ function Complete-QuickRestoration {
 }
 
 try {
-    $owner = [Diagnostics.Process]::GetProcessById($OwnerProcessId)
-    [void]$owner.Handle
     $worker = [Diagnostics.Process]::GetCurrentProcess()
     try { $session = $worker.SessionId } finally { $worker.Dispose() }
-    if ($session -eq 0 -or $owner.SessionId -ne $session) { throw 'An interactive Windows session is required' }
+    if ($session -eq 0) { throw 'An interactive Windows session is required' }
+    if (!$RecoverOnly) {
+        $owner = [Diagnostics.Process]::GetProcessById($OwnerProcessId)
+        [void]$owner.Handle
+        if ($owner.SessionId -ne $session) { throw 'An interactive Windows session is required' }
+    }
+    $dataDirectory = Get-QuickDataDirectory
+    if ($requestedReportPath) {
+        $candidate = [IO.Path]::GetFullPath($requestedReportPath)
+        if ([IO.Path]::GetDirectoryName($candidate) -ne $dataDirectory -or [IO.Path]::GetFileName($candidate) -notmatch $reportNamePattern) {
+            throw 'Quick optimization report must be in its protected data directory'
+        }
+        $ReportPath = $candidate
+    }
     $mutex = [Threading.Mutex]::new($false, 'Local\Win11Optimizer.QuickOptimization')
     try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
-    if (!$locked) { throw 'A previous quick optimization is still active' }
+    if (!$locked) {
+        if ($RecoverOnly) { $recoveryStatus.outcome = 'deferred'; return }
+        throw 'A previous quick optimization is still active'
+    }
 
     Import-Module -Name (Join-Path $PSScriptRoot 'modules\QuickOptimization.psm1') -Force
     Initialize-QuickOptimizationNative
 
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $userSid = $identity.User.Value } finally { $identity.Dispose() }
+
+    $recoveryStatus = Invoke-QuickRecovery $dataDirectory $userSid $session
+    if ($RecoverOnly) { return }
+    if ($recoveryStatus.outcome -eq 'restore-failed') {
+        $result.reason = 'pending-restoration'
+        throw 'A previous quick optimization must be restored before scheduling new adjustments.'
+    }
+    if (Test-QuickReleaseRequested) { return }
 
     $beforeProcesses = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
     $beforeLoad = Get-QuickOptimizationLoad
@@ -133,34 +275,33 @@ try {
     $result.outcome = 'no-eligible-process'
     $plan = @($planResult.Entries | Sort-Object -Property @{ Expression = 'CpuShare'; Descending = $true }, @{ Expression = { $_.Process.WorkingSet }; Descending = $true })
     if ($plan.Count -eq 0) { return }
+    $beforeRecord = $null
     if (![Win11Optimizer.QuickNative]::CanRestoreAfterOwnerExit()) {
-        $result.reason = 'independent-worker-unavailable'
-        if ($IndependentRetry -or !$ReportPath) { throw 'An independent restore worker is unavailable' }
-
-        # The replacement must acquire the same session lock and cancellation gate itself.
-        $mutex.ReleaseMutex()
-        $locked = $false
-        if ($owner.HasExited -or [IO.File]::Exists("$ReportPath.gate")) {
-            throw 'Quick optimization was cancelled before starting the restoration worker'
+        if (!$ReportPath) { throw 'Quick optimization requires a protected recovery journal in this Windows job' }
+        $recoveryPath = "$ReportPath.recovery"
+        $beforeRecord = [Action[int,long]]{
+            param([int]$threadId, [long]$threadCreatedAt)
+            $rows = @($script:recoveryRows) + [ordered]@{
+                pid = $process.Id
+                name = $process.Name
+                processCreatedAt = [string]$process.CreatedAt
+                tid = $threadId
+                threadCreatedAt = [string]$threadCreatedAt
+            }
+            Write-QuickRecoveryJournal $recoveryPath $userSid $session $rows
+            $script:recoveryRows = $rows
+            if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) {
+                throw 'Quick optimization startup ended before scheduling'
+            }
         }
-        $scriptPath = $PSCommandPath.Replace("'", "''")
-        $resultPath = $ReportPath.Replace("'", "''")
-        $invocation = "& '$scriptPath' -OwnerProcessId $OwnerProcessId -ReportPath '$resultPath' -IndependentRetry"
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invocation))
-        [Win11Optimizer.QuickNative]::RunIndependentRestorationWorker($encoded)
-        if (!$owner.HasExited -and ![IO.File]::Exists($ReportPath)) {
-            throw 'The independent restoration worker exited without a result'
-        }
-        $delegated = $true
-        return
     }
 
     $beforeMutation = [Action]{
-        if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
+        if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
         if (!$script:mutationAuthorized) {
             if ($ReportPath -and !(Enter-QuickOptimizationGate $ReportPath)) { throw 'Quick optimization was cancelled before scheduling' }
             $script:mutationAuthorized = $true
-            if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
+            if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
         }
     }
     $lease = [Diagnostics.Stopwatch]::StartNew()
@@ -168,7 +309,7 @@ try {
     $nextProtectionAt = 0
     $nextAudioAt = 1500
     foreach ($entry in $plan) {
-        if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { break }
+        if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { break }
         $process = $entry.Process
         $threads = @()
         if ($entry.Memory) { $threads = @(Get-ActiveMemoryThreads $process.Id $process.CreatedAt) }
@@ -187,37 +328,37 @@ try {
             $nextProtectionAt = $lease.Elapsed.TotalMilliseconds + 500
         }
         if ($protection.ContainsKey($process.Id)) { continue }
-        if ($owner.HasExited -or $startup.Elapsed.TotalSeconds -ge 15) { break }
+        if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { break }
         $target = [Win11Optimizer.QuickNative+Target]::Open($process.Id, $process.CreatedAt, $userSid)
         if (!$target) { continue }
-        $targets.Add([pscustomobject]@{ Id = $process.Id; Name = $process.Name; Target = $target; RestoreRequired = $false; RestoreError = $null })
-        $target.Apply($entry.Cpu, [int[]]$threads, $beforeMutation)
+        $targets.Add([pscustomobject]@{ Id = $process.Id; Name = $process.Name; CreatedAt = $process.CreatedAt; Target = $target; RestoreRequired = $false; RestoreError = $null })
+        $target.Apply($entry.Cpu, [int[]]$threads, $beforeMutation, $beforeRecord)
         if ($target.CpuApplied -or $target.MemoryApplied) {
             $result.adjustments += [ordered]@{
                 name = $process.Name; pid = $process.Id; cpu = $target.CpuApplied; memory = $target.MemoryApplied
             }
-        } elseif (!$target.Restore()) {
-            throw 'A priority change could not be verified or immediately restored'
         } else {
-            $target.Dispose()
-            $targets.RemoveAt($targets.Count - 1)
+            $lastTarget = $targets.Count - 1
+            Restore-QuickTarget $lastTarget
+            if ($targets.Count -gt $lastTarget) { throw 'A priority change could not be verified or immediately restored' }
         }
     }
     if ($result.adjustments.Count -eq 0) { return }
     $result.outcome = 'applied'
     $result.durationSeconds = $durationSeconds
+    if ($recoveryPath) { $result.mode = 'recoverable' }
     Write-QuickResult
 
     $lastLoad = $afterLoad
     $nextLoadAt = $lease.Elapsed.TotalMilliseconds + 1500
     $reliefSamples = 0
     $lastWindows = $null
-    while ($targets.Count -gt 0 -and !$owner.HasExited) {
+    while ($targets.Count -gt 0 -and !(Test-QuickReleaseRequested)) {
         $remainingLease = $durationSeconds * 1000 - $lease.ElapsedMilliseconds
         # Leave time to start restoring before the lease expires if a query stalls.
         if ($remainingLease -le 1000) { break }
         Start-Sleep -Milliseconds ([math]::Min(500, $remainingLease - 1000))
-        if ($lease.ElapsedMilliseconds -ge ($durationSeconds * 1000 - 1000) -or $owner.HasExited) { break }
+        if ($lease.ElapsedMilliseconds -ge ($durationSeconds * 1000 - 1000) -or (Test-QuickReleaseRequested)) { break }
         $refreshProtection = $false
         if ($lease.Elapsed.TotalMilliseconds -ge $nextLoadAt) {
             $currentLoad = Get-QuickOptimizationLoad
@@ -245,21 +386,20 @@ try {
     $result.outcome = 'failed'
     $result.adjustments = @()
     $result.durationSeconds = 0
-    if ($result.Contains('reason')) {
-        Write-QuickDiagnostic ('An independent restore worker is unavailable: ' + $_.Exception.Message)
-    } else { Write-QuickDiagnostic $_.Exception.Message }
+    if ($RecoverOnly) { $recoveryStatus.outcome = 'restore-failed' }
+    Write-QuickDiagnostic $_.Exception.Message
 } finally {
     try {
-        Complete-QuickRestoration
+        if (!$RecoverOnly) { Complete-QuickRestoration }
     } finally {
         if ($locked) { $mutex.ReleaseMutex() }
         if ($mutex) { $mutex.Dispose() }
         $ownerExited = $owner -and $owner.HasExited
         if ($owner) { $owner.Dispose() }
-        if ($delegated) {
-            # The replacement owns the reports and any diagnostics needed after owner exit.
+        if ($RecoverOnly) {
+            [Console]::Out.WriteLine(($recoveryStatus | ConvertTo-Json -Depth 4 -Compress))
         } elseif ($ownerExited -and $ReportPath -and $targets.Count -eq 0) {
-            foreach ($suffix in @('', '.tmp', '.log', '.gate', '.active', '.active.tmp', '.restore', '.restore.tmp')) {
+            foreach ($suffix in @('', '.tmp', '.log', '.gate', '.active', '.active.tmp', '.restore', '.restore.tmp', '.release')) {
                 Remove-Item -LiteralPath "$ReportPath$suffix" -ErrorAction SilentlyContinue
             }
         } elseif (!$reported) { Write-QuickResult }

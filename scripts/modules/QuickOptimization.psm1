@@ -43,19 +43,6 @@ namespace Win11Optimizer {
             public UIntPtr PeakWorkingSet, WorkingSet, PeakPagedPool, PagedPool,
                 PeakNonpagedPool, NonpagedPool, Pagefile, PeakPagefile;
         }
-        [StructLayout(LayoutKind.Sequential)]
-        private struct StartupInfo {
-            public uint Size;
-            public IntPtr Reserved, Desktop, Title;
-            public uint X, Y, Width, Height, Columns, Rows, Fill, Flags;
-            public ushort ShowWindow, ReservedSize;
-            public IntPtr ReservedBytes, StandardInput, StandardOutput, StandardError;
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ProcessInformation {
-            public IntPtr Process, Thread;
-            public uint ProcessId, ThreadId;
-        }
 
         private const int ThreadMemoryPriority = 0;
         private const int ProcessPowerThrottling = 4;
@@ -71,6 +58,7 @@ namespace Win11Optimizer {
         private const uint WaitSignaled = 0;
         private const uint WaitTimeout = 258;
         private const int NoMoreFiles = 18;
+        private const int InvalidParameter = 87;
         private const uint ProcessSnapshot = 2;
 
         private delegate bool EnumWindow(IntPtr window, IntPtr parameter);
@@ -84,14 +72,8 @@ namespace Win11Optimizer {
         [DllImport("kernel32.dll")] private static extern ushort GetActiveProcessorGroupCount();
         [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
         [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll")] private static extern int GetCurrentProcessId();
         [DllImport("kernel32.dll")] private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inJob);
-        [DllImport("kernel32.dll", EntryPoint = "IsProcessInJob", SetLastError = true)] private static extern bool IsChildInJob(SafeProcessHandle process, IntPtr job, out bool inJob);
-        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool CreateProcessW(string application, StringBuilder command, IntPtr processAttributes,
-            IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory,
-            ref StartupInfo startup, out ProcessInformation child);
-        [DllImport("kernel32.dll", SetLastError = true)] private static extern uint ResumeThread(SafeWaitHandle thread);
-        [DllImport("kernel32.dll")] private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool Process32FirstW(SafeFileHandle snapshot, ref ProcessEntry entry);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool Process32NextW(SafeFileHandle snapshot, ref ProcessEntry entry);
@@ -99,12 +81,13 @@ namespace Win11Optimizer {
         [DllImport("kernel32.dll")] private static extern bool IsProcessCritical(SafeProcessHandle process, out bool critical);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref uint size);
         [DllImport("kernel32.dll")] private static extern bool K32GetProcessMemoryInfo(SafeProcessHandle process, ref ProcessMemory memory, uint size);
-        [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
         [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(SafeProcessHandle process, out FileTime created, out FileTime exited, out FileTime kernel, out FileTime user);
         [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(SafeHandle handle, uint milliseconds);
         [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out IntPtr token);
         [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
-        [DllImport("kernel32.dll")] private static extern SafeWaitHandle OpenThread(uint access, bool inherit, int tid);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeWaitHandle OpenThread(uint access, bool inherit, int tid);
+        [DllImport("kernel32.dll")] private static extern bool GetThreadTimes(SafeWaitHandle thread, out FileTime created, out FileTime exited, out FileTime kernel, out FileTime user);
         [DllImport("kernel32.dll")] private static extern int GetProcessIdOfThread(SafeWaitHandle thread);
         [DllImport("kernel32.dll")] private static extern bool GetThreadInformation(SafeWaitHandle thread, int information, out uint value, uint size);
         [DllImport("kernel32.dll")] private static extern bool SetThreadInformation(SafeWaitHandle thread, int information, ref uint value, uint size);
@@ -115,37 +98,6 @@ namespace Win11Optimizer {
         public static bool CanRestoreAfterOwnerExit() {
             bool inJob;
             return IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob) && !inJob;
-        }
-
-        public static void RunIndependentRestorationWorker(string encodedCommand) {
-            string systemDirectory = Environment.SystemDirectory;
-            string exe = System.IO.Path.Combine(systemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            var command = new StringBuilder("\"" + exe + "\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodedCommand);
-            var startup = new StartupInfo { Size = (uint)Marshal.SizeOf(typeof(StartupInfo)) };
-            ProcessInformation info;
-            const uint createSuspended = 0x00000004, breakawayFromJob = 0x01000000, createNoWindow = 0x08000000;
-            // Windows grants the request only when the existing job policy permits it.
-            if (!CreateProcessW(exe, command, IntPtr.Zero, IntPtr.Zero, false,
-                createSuspended | breakawayFromJob | createNoWindow, IntPtr.Zero, systemDirectory, ref startup, out info)) {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            }
-            using (var process = new SafeProcessHandle(info.Process, true))
-            using (var thread = new SafeWaitHandle(info.Thread, true)) {
-                bool resumed = false;
-                try {
-                    bool inJob;
-                    if (!IsChildInJob(process, IntPtr.Zero, out inJob)) throw new Win32Exception(Marshal.GetLastWin32Error());
-                    if (inJob) throw new InvalidOperationException("Windows kept the restoration worker in a job.");
-                    if (ResumeThread(thread) == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
-                    resumed = true;
-                    if (WaitForSingleObject(process, uint.MaxValue) != WaitSignaled) {
-                        throw new InvalidOperationException("Could not wait for the independent restoration worker.");
-                    }
-                } finally {
-                    // Only terminate our own suspended child, before any PowerShell code can run.
-                    if (!resumed) TerminateProcess(process, 1);
-                }
-            }
         }
 
         public static int ForegroundWindowOwner() {
@@ -273,6 +225,83 @@ namespace Win11Optimizer {
             return result;
         }
 
+        private static bool IsExited(SafeHandle handle) {
+            return WaitForSingleObject(handle, 0) == WaitSignaled;
+        }
+
+        private static uint ReadThreadMemory(SafeWaitHandle thread) {
+            uint value;
+            return GetThreadInformation(thread, ThreadMemoryPriority, out value, 4) ? value : 0;
+        }
+
+        private static bool ReadPowerState(SafeProcessHandle process, out PowerState value) {
+            value = new PowerState { Version = 1 };
+            return ReadPower(process, ProcessPowerThrottling, ref value, 12);
+        }
+
+        private static bool IsCpuSystemManaged(SafeProcessHandle process) {
+            PowerState power;
+            return ReadPowerState(process, out power) && power.Control == 0 && power.State == 0;
+        }
+
+        private static bool RestoreCpu(SafeProcessHandle process) {
+            uint state = WaitForSingleObject(process, 0);
+            if (state != WaitTimeout) return state == WaitSignaled;
+            PowerState power;
+            if (!ReadPowerState(process, out power)) return IsExited(process);
+            // Leave policies that no longer match the adjustment alone.
+            if (power.Control != ExecutionSpeed || power.State != ExecutionSpeed) return true;
+            var automatic = new PowerState { Version = 1 };
+            return (WritePower(process, ProcessPowerThrottling, ref automatic, 12) && IsCpuSystemManaged(process)) || IsExited(process);
+        }
+
+        private static bool RestoreThreadMemory(SafeWaitHandle thread) {
+            uint state = WaitForSingleObject(thread, 0);
+            if (state != WaitTimeout) return state == WaitSignaled;
+            uint current = ReadThreadMemory(thread);
+            if (current == 0) return IsExited(thread);
+            if (current != BelowNormalMemory) return true;
+            uint original = NormalMemory;
+            return (SetThreadInformation(thread, ThreadMemoryPriority, ref original, 4) && ReadThreadMemory(thread) == original) || IsExited(thread);
+        }
+
+        public static bool RecoverAdjustment(int pid, long processCreatedAt, string userSid, int tid, long threadCreatedAt) {
+            if (pid <= 4 || processCreatedAt <= 0 || tid < 0 || (tid == 0 ? threadCreatedAt != 0 : threadCreatedAt <= 0)
+                || String.IsNullOrEmpty(userSid)) return false;
+            using (var identity = WindowsIdentity.GetCurrent()) {
+                if (identity.User == null || identity.User.Value != userSid) return false;
+            }
+
+            using (var process = OpenProcess(tid == 0 ? ProcessAccess : QueryProcessAccess, false, pid)) {
+                if (process.IsInvalid) return Marshal.GetLastWin32Error() == InvalidParameter;
+                uint processState = WaitForSingleObject(process, 0);
+                if (processState != WaitTimeout) return processState == WaitSignaled;
+                FileTime created, exited, kernel, user;
+                if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) return IsExited(process);
+                if (created.Ticks != processCreatedAt) return true;
+
+                bool critical;
+                uint targetSession, workerSession, protectionLevel;
+                if (ReadOwnerSid(process) != userSid || !ProcessIdToSessionId(pid, out targetSession)
+                    || !ProcessIdToSessionId(GetCurrentProcessId(), out workerSession) || targetSession != workerSession
+                    || !IsProcessCritical(process, out critical) || critical
+                    || !ReadProtectionLevel(process, ProcessProtectionLevelInfo, out protectionLevel, 4)
+                    || protectionLevel != ProtectionLevelNone) return IsExited(process);
+                if (tid == 0) return RestoreCpu(process);
+
+                using (var thread = OpenThread(ThreadAccess, false, tid)) {
+                    if (thread.IsInvalid) return Marshal.GetLastWin32Error() == InvalidParameter;
+                    if (IsExited(thread) || IsExited(process)) return true;
+                    int threadPid = GetProcessIdOfThread(thread);
+                    if (threadPid == 0) return IsExited(thread);
+                    if (threadPid != pid) return true;
+                    if (!GetThreadTimes(thread, out created, out exited, out kernel, out user)) return IsExited(thread);
+                    if (created.Ticks != threadCreatedAt) return true;
+                    return RestoreThreadMemory(thread);
+                }
+            }
+        }
+
         public sealed class Target : IDisposable {
             private readonly SafeProcessHandle handle;
             private readonly List<SafeWaitHandle> memoryThreads = new List<SafeWaitHandle>();
@@ -307,19 +336,8 @@ namespace Win11Optimizer {
                 }
             }
 
-            private static uint ReadThreadMemory(SafeWaitHandle thread) {
-                uint value;
-                return GetThreadInformation(thread, ThreadMemoryPriority, out value, 4) ? value : 0;
-            }
-
-            private bool ReadPowerState(out PowerState value) {
-                value = new PowerState { Version = 1 };
-                return ReadPower(handle, ProcessPowerThrottling, ref value, 12);
-            }
-
             public bool IsCpuSystemManaged() {
-                PowerState power;
-                return ReadPowerState(out power) && power.Control == 0 && power.State == 0;
+                return QuickNative.IsCpuSystemManaged(handle);
             }
 
             public void Apply(bool cpu, int[] threadIds) {
@@ -327,14 +345,21 @@ namespace Win11Optimizer {
             }
 
             public void Apply(bool cpu, int[] threadIds, Action beforeMutation) {
+                Apply(cpu, threadIds, beforeMutation, null);
+            }
+
+            public void Apply(bool cpu, int[] threadIds, Action beforeMutation, Action<int, long> beforeRecord) {
                 if (!Alive) return;
                 PowerState power;
                 if (cpu && IsCpuSystemManaged()) {
                     var eco = new PowerState { Version = 1, Control = ExecutionSpeed, State = ExecutionSpeed };
                     if (beforeMutation != null) beforeMutation();
-                    changedCpu = WritePower(handle, ProcessPowerThrottling, ref eco, 12);
-                    CpuApplied = changedCpu && ReadPowerState(out power) && power.Control == eco.Control && power.State == eco.State;
-                    if (changedCpu && !CpuApplied) throw new InvalidOperationException("Unable to verify process EcoQoS");
+                    if (beforeRecord != null) beforeRecord(0, 0);
+                    if (Alive && IsCpuSystemManaged()) {
+                        changedCpu = WritePower(handle, ProcessPowerThrottling, ref eco, 12);
+                        CpuApplied = changedCpu && ReadPowerState(handle, out power) && power.Control == eco.Control && power.State == eco.State;
+                        if (changedCpu && !CpuApplied) throw new InvalidOperationException("Unable to verify process EcoQoS");
+                    }
                 }
                 // Process memory priority is inherited by new children. Live thread hints stay on their original threads.
                 foreach (int tid in threadIds) {
@@ -343,7 +368,11 @@ namespace Win11Optimizer {
                         uint value = BelowNormalMemory;
                         if (thread.IsInvalid || GetProcessIdOfThread(thread) != pid || !Alive
                             || ReadThreadMemory(thread) != NormalMemory) continue;
+                        FileTime created = default(FileTime), exited, kernel, user;
+                        if (beforeRecord != null && (!GetThreadTimes(thread, out created, out exited, out kernel, out user) || created.Ticks <= 0)) continue;
                         if (beforeMutation != null) beforeMutation();
+                        if (beforeRecord != null) beforeRecord(tid, created.Ticks);
+                        if (!Alive || ReadThreadMemory(thread) != NormalMemory) continue;
                         if (!SetThreadInformation(thread, ThreadMemoryPriority, ref value, 4)) continue;
                         memoryThreads.Add(thread);
                         MemoryApplied = ReadThreadMemory(thread) == value;
@@ -357,22 +386,10 @@ namespace Win11Optimizer {
                 uint processState = WaitForSingleObject(handle, 0);
                 if (processState == WaitSignaled) return true;
                 if (processState != WaitTimeout) return false;
-                if (changedCpu) {
-                    PowerState power;
-                    if (ReadPowerState(out power)) {
-                        var automatic = new PowerState { Version = 1 };
-                        // If another caller changed the policy, leave that newer policy in place.
-                        changedCpu = power.Control == ExecutionSpeed && power.State == ExecutionSpeed
-                            && !(WritePower(handle, ProcessPowerThrottling, ref automatic, 12) && IsCpuSystemManaged());
-                    }
-                }
+                if (changedCpu) changedCpu = !RestoreCpu(handle);
                 for (int i = memoryThreads.Count - 1; i >= 0; i--) {
                     SafeWaitHandle thread = memoryThreads[i];
-                    uint state = WaitForSingleObject(thread, 0);
-                    uint current = state == WaitTimeout ? ReadThreadMemory(thread) : 0;
-                    uint original = NormalMemory;
-                    if (state != WaitSignaled && (current == 0 || (current == BelowNormalMemory
-                        && !(SetThreadInformation(thread, ThreadMemoryPriority, ref original, 4) && ReadThreadMemory(thread) == original)))) continue;
+                    if (!RestoreThreadMemory(thread)) continue;
                     thread.Dispose();
                     memoryThreads.RemoveAt(i);
                 }

@@ -1,3 +1,5 @@
+import type { QuickOptimizationStartupRestoration } from "./performance";
+
 export type RuntimeInitializationState = "initializing" | "ready" | "error";
 
 export interface WindowsRuntimeInfo {
@@ -14,6 +16,7 @@ export interface RuntimeCapabilities {
   mutationsEnabled: boolean;
   packageVersion: string;
   windows: WindowsRuntimeInfo | null;
+  quickRestoration?: QuickOptimizationStartupRestoration;
   error?: string;
 }
 
