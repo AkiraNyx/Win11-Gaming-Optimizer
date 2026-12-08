@@ -140,11 +140,12 @@ async function runNoticeChecks(page) {
   const quickPath = '**/api/quick-optimize';
   const operationId = '674553e4-61a9-4f7c-8fdd-5cdb1ec2ab59';
   const restorePath = `${quickPath}/${operationId}`;
-  const statusPath = '**/api/status';
+  const statusPath = url => url.pathname === '/api/status';
   const tests = [
     { outcome: 'no-pressure', tone: 'info', message: '无需调整', token: '--ax-color-accent-text' },
     { outcome: 'applied', tone: 'success', message: '已临时调整 1 个后台进程', token: '--ax-color-success' },
-    { outcome: 'sample-unavailable', tone: 'warning', message: '负载或应用活动数据', token: '--ax-color-warning' },
+    { outcome: 'no-applicable-adjustment', tone: 'info', message: '本次没有可应用的调整', token: '--ax-color-accent-text', eligible: 2 },
+    { outcome: 'sample-unavailable', tone: 'warning', message: '负载或应用活动数据', token: '--ax-color-warning', availableMB: 8192 },
     { outcome: 'failed', tone: 'danger', message: '一键优化未完成', token: '--ax-color-danger' },
   ];
   let test;
@@ -152,18 +153,19 @@ async function runNoticeChecks(page) {
   let failedWithLease = false;
   const quickFixture = route => {
     assert.equal(route.request().method(), 'POST');
+    if (test.httpError) return route.fulfill({ status: 500, json: { error: 'Mock worker startup failure', operationId } });
     const applied = test.outcome === 'applied';
     return route.fulfill({ json: {
+      operationId,
       outcome: test.outcome,
-      ...(test.reason ? { reason: test.reason, coverage: { scanned: 396, protected: 362, eligible: 2 } } : {}),
-      ...(test.mode ? { mode: test.mode } : {}),
+      ...(test.eligible ? { coverage: { scanned: 396, protected: 362, eligible: test.eligible } } : {}),
       cpuPercent: applied ? 88 : null,
-      availableMB: applied ? 1900 : null,
-      memoryPressure: applied,
+      availableMB: applied || test.eligible ? 1900 : test.availableMB ?? null,
+      memoryPressure: applied || !!test.eligible,
       cpuPressure: applied,
       adjustments: applied ? [{ name: 'TestBackgroundApp', pid: 701, cpu: true, memory: true }] : [],
       durationSeconds: applied ? 45 : 0,
-      ...(applied || failedWithLease ? { operationId } : {}),
+      ...(applied || failedWithLease ? { restorationPending: true } : {}),
     } });
   };
   const restoreFixture = route => {
@@ -174,9 +176,15 @@ async function runNoticeChecks(page) {
       remaining: restoreOutcome === 'restore-failed' ? [{ name: 'TestRemainingApp', pid: 701 }] : [],
     } });
   };
-  const logFixture = route => route.fulfill({ json: {
-    operation: 'quick-optimize', running: false, phase: 'error', log: ['[ERR] Mock quick optimization failure'],
-  } });
+  const logFixture = route => {
+    const id = new URL(route.request().url()).searchParams.get('operationId');
+    assert.ok(id === null || id === operationId);
+    return route.fulfill({ json: id ? {
+      operationId: id, operation: 'quick-optimize', running: false, phase: 'error', log: ['[ERR] Mock quick optimization failure'],
+    } : {
+      operation: 'optimize', running: false, phase: 'done', log: ['[OK] Newer unrelated operation'],
+    } });
+  };
   const viewport = page.viewportSize();
   await page.setViewportSize({ width: 1920, height: 900 });
   await page.route(quickPath, quickFixture);
@@ -221,6 +229,7 @@ async function runNoticeChecks(page) {
         resultColors.push(visual.foreground);
 
         if (test.outcome === 'applied' && theme === 'day') {
+          await result.getByText('异常结束后，下次在同一用户会话启动时会尝试恢复。', { exact: false }).waitFor();
           const details = result.locator('details');
           const summary = details.locator('summary');
           assert.equal(await details.getAttribute('open'), null);
@@ -243,6 +252,8 @@ async function runNoticeChecks(page) {
             await notice.getByRole('list', { name: '尚未确认恢复的进程' }).getByText('TestRemainingApp（PID 701）').waitFor();
           }
           assert.equal(await quick.getAttribute('aria-busy'), 'false');
+        } else {
+          assert.equal(await quick.getAttribute('aria-busy'), 'false');
         }
       }
       colors.push(resultColors);
@@ -258,15 +269,28 @@ async function runNoticeChecks(page) {
     await page.keyboard.press('Escape');
     await logDialog.waitFor({ state: 'detached' });
     assert.equal(await logTrigger.evaluate(node => node === document.activeElement), true);
-    test = { outcome: 'failed', reason: 'independent-worker-unavailable' };
+    await page.locator('.optimizer-sidebar').getByRole('button', { name: /^运行日志/ }).click();
+    await logDialog.getByText('[OK] Newer unrelated operation', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await logDialog.waitFor({ state: 'detached' });
+
+    test = { outcome: 'no-applicable-adjustment', eligible: 2 };
     await quick.click();
-    await notice.getByText('当前启动环境无法让恢复工作进程独立运行。', { exact: true }).waitFor();
-    assert.equal(await logTrigger.isVisible(), true);
+    await notice.getByText('已找到符合条件的后台进程，本次没有可应用的调整。', { exact: true }).waitFor();
     await notice.locator('summary').press('Enter');
     await notice.getByText('扫描进程', { exact: true }).waitFor();
     await notice.getByText('396', { exact: true }).waitFor();
     await notice.getByText('符合调度条件', { exact: true }).waitFor();
     assert.equal(await quick.getAttribute('aria-busy'), 'false');
+
+    test = { httpError: true };
+    await quick.click();
+    await notice.getByText('暂时无法完成一键优化。', { exact: true }).waitFor();
+    await logTrigger.press('Enter');
+    await logDialog.getByText('[ERR] Mock quick optimization failure', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await logDialog.waitFor({ state: 'detached' });
+
     test = tests.at(-1);
     failedWithLease = true;
     restoreOutcome = 'restoring';
@@ -283,15 +307,6 @@ async function runNoticeChecks(page) {
     await notice.getByText('无法确认一键优化的恢复结果。', { exact: true }).waitFor();
     assert.equal(await quick.getAttribute('aria-busy'), 'false');
 
-    failedWithLease = false;
-    restoreOutcome = 'restoring';
-    test = { outcome: 'applied', mode: 'recoverable' };
-    await quick.click();
-    await notice.getByText('已临时调整 1 个后台进程，最多 45 秒。应用回到可见窗口或优化器正常关闭时会提前尝试恢复。异常结束后，下次启动会尝试恢复。', { exact: true }).waitFor();
-    assert.equal(await quick.getAttribute('aria-busy'), 'true');
-    restoreOutcome = 'restored';
-    await notice.getByText('一键优化的临时调整均已恢复。', { exact: true }).waitFor();
-    assert.equal(await quick.getAttribute('aria-busy'), 'false');
     await page.getByRole('button', { name: '切换日间主题' }).click();
   } finally {
     await page.unroute(quickPath, quickFixture);
@@ -307,6 +322,7 @@ async function runNoticeChecks(page) {
 
 async function runStartupRestorationChecks(page, setRestoration) {
   const entry = { name: 'TestRecoveredProcess', pid: 642 };
+  const pending = { name: 'TestPendingProcess', pid: 653 };
   const cases = [
     { outcome: 'restored', tone: 'success', message: '已恢复上次调度留下的临时调整。' },
     { outcome: 'restore-failed', tone: 'danger', message: '上次调度的临时调整未能全部恢复。' },
@@ -316,6 +332,7 @@ async function runStartupRestorationChecks(page, setRestoration) {
   const pendingFixture = route => route.fulfill({ json: {
     outcome: 'failed', reason: 'pending-restoration', cpuPercent: null, availableMB: null,
     memoryPressure: false, cpuPressure: false, adjustments: [], durationSeconds: 0,
+    pendingRecovery: { outcome: 'restore-failed', remaining: [pending] },
   } });
   await page.route(quickPath, pendingFixture);
   try {
@@ -335,7 +352,7 @@ async function runStartupRestorationChecks(page, setRestoration) {
         await blockedNotice.getByText('上次调度的恢复尚未完成，已暂停新的临时调整。', { exact: true }).waitFor();
         const blockedDetails = blockedNotice.locator('details');
         if (await blockedDetails.getAttribute('open') === null) await blockedDetails.locator('summary').press('Enter');
-        await blockedNotice.getByRole('list', { name: '尚未确认恢复的进程' }).getByText('TestRecoveredProcess（PID 642）', { exact: true }).waitFor();
+        await blockedNotice.getByRole('list', { name: '尚未确认恢复的进程' }).getByText('TestPendingProcess（PID 653）', { exact: true }).waitFor();
         assert.equal(await quick.getAttribute('aria-busy'), 'false');
       }
     }

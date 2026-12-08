@@ -2,7 +2,7 @@
 [CmdletBinding(DefaultParameterSetName='Optimize')]
 param(
     [Parameter(Mandatory, ParameterSetName='Optimize')][int]$OwnerProcessId,
-    [Parameter(ParameterSetName='Optimize')][string]$ReportPath,
+    [Parameter(Mandatory, ParameterSetName='Optimize')][string]$ReportPath,
     [Parameter(Mandatory, ParameterSetName='Recovery')][switch]$RecoverOnly
 )
 
@@ -158,27 +158,39 @@ function Get-QuickActiveProtection($Processes, $Windows, $Audio) {
     Get-QuickOptimizationProtection $Processes (@($Windows) + @($Audio)) @($OwnerProcessId, $PID)
 }
 
-function Restore-QuickTarget([int]$Index) {
+function Restore-QuickTarget([int]$Index, [bool]$Cpu = $true, [bool]$Memory = $true) {
     $entry = $targets[$Index]
     try {
-        if (!$entry.Target.Restore()) { return }
+        $cpuRestored = $Cpu -and $entry.CpuPending -and $entry.Target.RestoreCpuAdjustment()
+        $memoryRestored = $Memory -and $entry.MemoryPending -and $entry.Target.RestoreMemoryAdjustment()
+        if (!$cpuRestored -and !$memoryRestored) { return }
         if ($recoveryPath -and $script:recoveryRows.Count -gt 0) {
-            $rows = @($script:recoveryRows | Where-Object { $_.pid -ne $entry.Id -or $_.processCreatedAt -ne [string]$entry.CreatedAt })
+            $rows = @($script:recoveryRows | Where-Object {
+                if ($_.pid -ne $entry.Id -or $_.processCreatedAt -ne [string]$entry.CreatedAt) { $true }
+                elseif ($_.tid -eq 0) { !$cpuRestored }
+                else { !$memoryRestored }
+            })
             if ($rows.Count -ne $script:recoveryRows.Count) {
                 Write-QuickRecoveryJournal $recoveryPath $userSid $session $rows
                 $script:recoveryRows = $rows
             }
         }
-        $entry.Target.Dispose()
-        $targets.RemoveAt($Index)
+        if ($cpuRestored) { $entry.CpuPending = $false }
+        if ($memoryRestored) { $entry.MemoryPending = $false }
+        if (!$entry.CpuPending -and !$entry.MemoryPending) {
+            $entry.Target.Dispose()
+            $targets.RemoveAt($Index)
+        }
     } catch { $entry.RestoreError = $_.Exception.Message }
 }
 
-function Restore-QuickProtectedTargets([hashtable]$Protection) {
+function Restore-QuickProtectedTargets([hashtable]$Protection, [bool]$CpuRelieved = $false, [bool]$MemoryRelieved = $false) {
     for ($i = $targets.Count - 1; $i -ge 0; $i--) {
         $entry = $targets[$i]
         if (!$entry.Target.Alive -or $Protection.ContainsKey($entry.Id)) { $entry.RestoreRequired = $true }
-        if ($entry.RestoreRequired) { Restore-QuickTarget $i }
+        if ($entry.RestoreRequired -or $CpuRelieved -or $MemoryRelieved) {
+            Restore-QuickTarget $i ($entry.RestoreRequired -or $CpuRelieved) ($entry.RestoreRequired -or $MemoryRelieved)
+        }
     }
 }
 
@@ -239,6 +251,7 @@ try {
     if ($RecoverOnly) { return }
     if ($recoveryStatus.outcome -eq 'restore-failed') {
         $result.reason = 'pending-restoration'
+        $result.pendingRecovery = $recoveryStatus
         throw 'A previous quick optimization must be restored before scheduling new adjustments.'
     }
     if (Test-QuickReleaseRequested) { return }
@@ -251,14 +264,14 @@ try {
     $afterProcesses = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
     $sample.Stop()
     $pressure = Get-QuickOptimizationPressure $beforeLoad $afterLoad
-    foreach ($key in $pressure.Keys) { $result[$key] = $pressure[$key] }
+    foreach ($key in @('cpuPercent', 'availableMB', 'cpuPressure', 'memoryPressure')) { $result[$key] = $pressure[$key] }
 
     if ($null -eq $result.cpuPercent -and $null -eq $result.availableMB) {
         $result.outcome = 'sample-unavailable'
         return
     }
     $underPressure = $result.cpuPressure -or $result.memoryPressure
-    $result.outcome = if ($underPressure) { 'sample-unavailable' } else { 'no-pressure' }
+    $result.outcome = if (!$underPressure -and $null -ne $pressure.cpuPercent -and $pressure.memorySampleAvailable) { 'no-pressure' } else { 'sample-unavailable' }
     try {
         Import-Module -Name (Join-Path $PSScriptRoot 'modules\QuickOptimizationAudio.psm1') -Force
         $audioOwners = Get-QuickOptimizationActiveAudioProcessIds
@@ -275,31 +288,28 @@ try {
     $result.outcome = 'no-eligible-process'
     $plan = @($planResult.Entries | Sort-Object -Property @{ Expression = 'CpuShare'; Descending = $true }, @{ Expression = { $_.Process.WorkingSet }; Descending = $true })
     if ($plan.Count -eq 0) { return }
-    $beforeRecord = $null
-    if (![Win11Optimizer.QuickNative]::CanRestoreAfterOwnerExit()) {
-        if (!$ReportPath) { throw 'Quick optimization requires a protected recovery journal in this Windows job' }
-        $recoveryPath = "$ReportPath.recovery"
-        $beforeRecord = [Action[int,long]]{
-            param([int]$threadId, [long]$threadCreatedAt)
-            $rows = @($script:recoveryRows) + [ordered]@{
-                pid = $process.Id
-                name = $process.Name
-                processCreatedAt = [string]$process.CreatedAt
-                tid = $threadId
-                threadCreatedAt = [string]$threadCreatedAt
-            }
-            Write-QuickRecoveryJournal $recoveryPath $userSid $session $rows
-            $script:recoveryRows = $rows
-            if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) {
-                throw 'Quick optimization startup ended before scheduling'
-            }
+    $result.outcome = 'no-applicable-adjustment'
+    $recoveryPath = "$ReportPath.recovery"
+    $beforeRecord = [Action[int,long]]{
+        param([int]$threadId, [long]$threadCreatedAt)
+        $rows = @($script:recoveryRows) + [ordered]@{
+            pid = $process.Id
+            name = $process.Name
+            processCreatedAt = [string]$process.CreatedAt
+            tid = $threadId
+            threadCreatedAt = [string]$threadCreatedAt
+        }
+        Write-QuickRecoveryJournal $recoveryPath $userSid $session $rows
+        $script:recoveryRows = $rows
+        if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) {
+            throw 'Quick optimization startup ended before scheduling'
         }
     }
 
     $beforeMutation = [Action]{
         if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
         if (!$script:mutationAuthorized) {
-            if ($ReportPath -and !(Enter-QuickOptimizationGate $ReportPath)) { throw 'Quick optimization was cancelled before scheduling' }
+            if (!(Enter-QuickOptimizationGate $ReportPath)) { throw 'Quick optimization was cancelled before scheduling' }
             $script:mutationAuthorized = $true
             if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
         }
@@ -331,27 +341,32 @@ try {
         if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { break }
         $target = [Win11Optimizer.QuickNative+Target]::Open($process.Id, $process.CreatedAt, $userSid)
         if (!$target) { continue }
-        $targets.Add([pscustomobject]@{ Id = $process.Id; Name = $process.Name; CreatedAt = $process.CreatedAt; Target = $target; RestoreRequired = $false; RestoreError = $null })
+        $lastTarget = $targets.Count
+        $targets.Add([pscustomobject]@{
+            Id = $process.Id; Name = $process.Name; CreatedAt = $process.CreatedAt; Target = $target
+            CpuPending = $entry.Cpu; MemoryPending = $entry.Memory; RestoreRequired = $false; RestoreError = $null
+        })
         $target.Apply($entry.Cpu, [int[]]$threads, $beforeMutation, $beforeRecord)
+        if ($entry.Cpu -ne $target.CpuApplied -or $entry.Memory -ne $target.MemoryApplied) {
+            Restore-QuickTarget $lastTarget (!$target.CpuApplied) (!$target.MemoryApplied)
+        }
         if ($target.CpuApplied -or $target.MemoryApplied) {
             $result.adjustments += [ordered]@{
                 name = $process.Name; pid = $process.Id; cpu = $target.CpuApplied; memory = $target.MemoryApplied
             }
-        } else {
-            $lastTarget = $targets.Count - 1
-            Restore-QuickTarget $lastTarget
-            if ($targets.Count -gt $lastTarget) { throw 'A priority change could not be verified or immediately restored' }
+        } elseif ($targets.Count -gt $lastTarget) {
+            throw 'A priority change could not be verified or immediately restored'
         }
     }
     if ($result.adjustments.Count -eq 0) { return }
     $result.outcome = 'applied'
     $result.durationSeconds = $durationSeconds
-    if ($recoveryPath) { $result.mode = 'recoverable' }
     Write-QuickResult
 
     $lastLoad = $afterLoad
     $nextLoadAt = $lease.Elapsed.TotalMilliseconds + 1500
-    $reliefSamples = 0
+    $cpuReliefSamples = if ($result.adjustments | Where-Object { $_.cpu }) { 0 } else { 2 }
+    $memoryReliefSamples = if ($result.adjustments | Where-Object { $_.memory }) { 0 } else { 2 }
     $lastWindows = $null
     while ($targets.Count -gt 0 -and !(Test-QuickReleaseRequested)) {
         $remainingLease = $durationSeconds * 1000 - $lease.ElapsedMilliseconds
@@ -363,11 +378,13 @@ try {
         if ($lease.Elapsed.TotalMilliseconds -ge $nextLoadAt) {
             $currentLoad = Get-QuickOptimizationLoad
             $currentPressure = Get-QuickOptimizationPressure $lastLoad $currentLoad
-            $cpuSettled = !$pressure.cpuPressure -or ($null -ne $currentPressure.cpuPercent -and $currentPressure.cpuPercent -lt 65)
+            if ($cpuReliefSamples -lt 2) {
+                $cpuReliefSamples = if ($null -ne $currentPressure.cpuPercent -and $currentPressure.cpuPercent -lt 65) { $cpuReliefSamples + 1 } else { 0 }
+            }
             $memoryReliefBytes = [math]::Min(4GB, $currentLoad.MemoryTotal * 0.15) + 384MB
-            $memorySettled = !$pressure.memoryPressure -or ($currentLoad.MemoryTotal -gt 0 -and $currentLoad.MemoryAvailable -ge $memoryReliefBytes)
-            $reliefSamples = if ($cpuSettled -and $memorySettled) { $reliefSamples + 1 } else { 0 }
-            if ($reliefSamples -ge 2) { break }
+            if ($memoryReliefSamples -lt 2) {
+                $memoryReliefSamples = if ($currentLoad.MemoryTotal -gt 0 -and $currentLoad.MemoryAvailable -ge $memoryReliefBytes) { $memoryReliefSamples + 1 } else { 0 }
+            }
             $audioOwners = Get-QuickOptimizationActiveAudioProcessIds
             $refreshProtection = $true
             $lastLoad = $currentLoad
@@ -380,7 +397,7 @@ try {
             $protection = Get-QuickActiveProtection @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid) $owners $audioOwners
             $lastWindows = $windowKey
         }
-        Restore-QuickProtectedTargets $protection
+        Restore-QuickProtectedTargets $protection ($cpuReliefSamples -ge 2) ($memoryReliefSamples -ge 2)
     }
 } catch {
     $result.outcome = 'failed'

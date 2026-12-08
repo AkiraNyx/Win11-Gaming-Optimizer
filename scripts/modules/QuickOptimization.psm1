@@ -66,14 +66,13 @@ namespace Win11Optimizer {
         [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumWindow callback, IntPtr parameter);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
         [DllImport("kernel32.dll")] private static extern bool GetSystemTimes(out FileTime idle, out FileTime kernel, out FileTime user);
         [DllImport("kernel32.dll")] private static extern ushort GetActiveProcessorGroupCount();
         [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
-        [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll")] private static extern int GetCurrentProcessId();
-        [DllImport("kernel32.dll")] private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inJob);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool Process32FirstW(SafeFileHandle snapshot, ref ProcessEntry entry);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool Process32NextW(SafeFileHandle snapshot, ref ProcessEntry entry);
@@ -95,11 +94,6 @@ namespace Win11Optimizer {
         [DllImport("kernel32.dll", EntryPoint = "GetProcessInformation")] private static extern bool ReadProtectionLevel(SafeProcessHandle process, int information, out uint level, uint size);
         [DllImport("kernel32.dll", EntryPoint = "SetProcessInformation")] private static extern bool WritePower(SafeProcessHandle process, int information, ref PowerState value, uint size);
 
-        public static bool CanRestoreAfterOwnerExit() {
-            bool inJob;
-            return IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob) && !inJob;
-        }
-
         public static int ForegroundWindowOwner() {
             IntPtr foreground = GetForegroundWindow();
             int foregroundPid;
@@ -113,7 +107,7 @@ namespace Win11Optimizer {
             var windowClass = new StringBuilder(64);
             if (!EnumWindows(delegate(IntPtr window, IntPtr unused) {
                 int pid;
-                if (!IsWindowVisible(window) || GetWindowThreadProcessId(window, out pid) == 0) return true;
+                if (!IsWindowVisible(window) || IsIconic(window) || GetWindowThreadProcessId(window, out pid) == 0) return true;
                 owners.Add(pid);
                 if (GetClassName(window, windowClass, windowClass.Capacity) != 0 && windowClass.ToString() == "ApplicationFrameWindow") {
                     // The system frame can host a window owned by a separate application process.
@@ -340,14 +334,6 @@ namespace Win11Optimizer {
                 return QuickNative.IsCpuSystemManaged(handle);
             }
 
-            public void Apply(bool cpu, int[] threadIds) {
-                Apply(cpu, threadIds, null);
-            }
-
-            public void Apply(bool cpu, int[] threadIds, Action beforeMutation) {
-                Apply(cpu, threadIds, beforeMutation, null);
-            }
-
             public void Apply(bool cpu, int[] threadIds, Action beforeMutation, Action<int, long> beforeRecord) {
                 if (!Alive) return;
                 PowerState power;
@@ -382,18 +368,24 @@ namespace Win11Optimizer {
                 }
             }
 
-            public bool Restore() {
-                uint processState = WaitForSingleObject(handle, 0);
-                if (processState == WaitSignaled) return true;
-                if (processState != WaitTimeout) return false;
+            public bool RestoreCpuAdjustment() {
                 if (changedCpu) changedCpu = !RestoreCpu(handle);
+                return !changedCpu;
+            }
+
+            public bool RestoreMemoryAdjustment() {
                 for (int i = memoryThreads.Count - 1; i >= 0; i--) {
                     SafeWaitHandle thread = memoryThreads[i];
                     if (!RestoreThreadMemory(thread)) continue;
                     thread.Dispose();
                     memoryThreads.RemoveAt(i);
                 }
-                return !changedCpu && memoryThreads.Count == 0;
+                return memoryThreads.Count == 0;
+            }
+
+            public bool Restore() {
+                bool cpuRestored = RestoreCpuAdjustment();
+                return RestoreMemoryAdjustment() && cpuRestored;
             }
 
             public void Dispose() {
@@ -422,13 +414,15 @@ function Get-QuickOptimizationPressure {
         }
     }
     $available = if ($After.MemoryTotal -gt 0) { [int][math]::Floor($After.MemoryAvailable / 1MB) } else { $null }
+    $memorySampleAvailable = $Before.MemoryTotal -gt 0 -and $After.MemoryTotal -gt 0
     $memoryThreshold = [math]::Min(4GB, $After.MemoryTotal * 0.15)
 
     return [ordered]@{
         cpuPercent = if ($null -eq $cpu) { $null } else { [math]::Round($cpu, 1) }
         availableMB = $available
+        memorySampleAvailable = $memorySampleAvailable
         cpuPressure = $null -ne $cpu -and $cpu -ge 80
-        memoryPressure = $Before.MemoryTotal -gt 0 -and $After.MemoryTotal -gt 0 -and
+        memoryPressure = $memorySampleAvailable -and
             $Before.MemoryAvailable -lt $memoryThreshold -and $After.MemoryAvailable -lt $memoryThreshold
     }
 }

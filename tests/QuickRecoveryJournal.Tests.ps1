@@ -95,11 +95,17 @@ try {
     Write-QuickRecoveryJournal $matchingJournal $sid $self.SessionId @($bad)
     $outcome = Invoke-TestRecovery
     Assert-That ($outcome.outcome -eq 'restore-failed' -and [IO.File]::Exists($matchingJournal)) 'Malformed current-session records must remain available for diagnosis'
+
+    # PID 4 is rejected before opening a process, giving a valid record that cannot be restored.
+    $unrestorable = [ordered]@{ pid = 4; name = 'unrestorable fixture'; processCreatedAt = '1'; tid = 0; threadCreatedAt = '0' }
+    Write-QuickRecoveryJournal $matchingJournal $sid $self.SessionId @($unrestorable)
     $report = Join-Path $directory "quick-optimization-$([Guid]::NewGuid()).json"
     & $powerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -OwnerProcessId $self.Id -ReportPath $report
     if ($LASTEXITCODE -ne 0) { throw "Quick optimization worker exited with $LASTEXITCODE" }
     $blocked = [IO.File]::ReadAllText($report) | ConvertFrom-Json
     Assert-That ($blocked.outcome -eq 'failed' -and $blocked.reason -eq 'pending-restoration' -and ![IO.File]::Exists("$report.gate")) 'An unresolved journal must block mutation before the gate'
+    Assert-That ($blocked.pendingRecovery.outcome -eq 'restore-failed' -and $blocked.pendingRecovery.remaining.Count -eq 1 -and
+        $blocked.pendingRecovery.remaining[0].pid -eq 4) 'Quick optimization must report the current recovery attempt and its remaining PID'
 } finally {
     $self.Dispose()
     $env:WIN11OPTIMIZER_DATA_DIR = $previousDataDirectory

@@ -13,7 +13,7 @@ function statusMessage(state: QuickOptimizationState): string | null {
   if (state === null) return null;
   if (state === "pending") return "正在采样负载并检查全系统进程…";
   if (state === "operation-busy") return "已有系统操作或临时调度正在进行，请稍后重试。";
-  if (state === "request-error") return "暂时无法完成一键优化。";
+  if (state.outcome === "request-error") return "暂时无法完成一键优化。";
 
   if (state.restoration?.outcome === "restore-failed") return "一键优化的临时调整未能全部恢复，请查看运行日志。";
   if (state.restoration?.outcome === "unknown") return "无法确认一键优化的恢复结果。";
@@ -25,22 +25,18 @@ function statusMessage(state: QuickOptimizationState): string | null {
 
   switch (state.outcome) {
     case "applied":
-      if (state.mode === "recoverable") {
-        return `已临时调整 ${state.adjustments.length} 个后台进程，最多 ${state.durationSeconds} 秒。应用回到可见窗口或优化器正常关闭时会提前尝试恢复。异常结束后，下次启动会尝试恢复。`;
-      }
-      return `已临时调整 ${state.adjustments.length} 个后台进程。最多 ${state.durationSeconds} 秒，应用回到可见窗口时提前恢复。`;
+      return `已临时调整 ${state.adjustments.length} 个后台进程，最多 ${state.durationSeconds} 秒。应用恢复活动或优化器正常关闭时会提前尝试恢复。异常结束后，下次在同一用户会话启动时会尝试恢复。`;
     case "no-pressure":
       return "当前负载未达到调度条件，无需调整。";
     case "no-eligible-process":
       return "达到调度条件，当前没有符合条件的后台进程。";
+    case "no-applicable-adjustment":
+      return "已找到符合条件的后台进程，本次没有可应用的调整。";
     case "sample-unavailable":
       return "暂时无法获得有效的负载或应用活动数据，请稍后重试。";
     case "failed":
-      if (state.operationId) return "一键优化未完成，正在等待确认临时调整已恢复。";
       if (state.reason === "pending-restoration") return "上次调度的恢复尚未完成，已暂停新的临时调整。";
-      if (state.reason === "independent-worker-unavailable") {
-        return "当前启动环境无法让恢复工作进程独立运行。";
-      }
+      if (state.restorationPending) return "一键优化未完成，正在等待确认临时调整已恢复。";
       return "一键优化未完成。";
   }
 }
@@ -48,14 +44,14 @@ function statusMessage(state: QuickOptimizationState): string | null {
 export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }: {
   state: QuickOptimizationState;
   startupRestoration?: QuickOptimizationStartupRestoration;
-  onShowLog: () => void;
+  onShowLog: (operationId?: string) => void;
 }) {
-  const result = typeof state === "object" ? state : null;
+  const operation = typeof state === "object" ? state : null;
+  const result = operation?.outcome !== "request-error" ? operation : null;
   const startup = state === null ? startupRestoration : undefined;
   const message = startup ? startupMessages[startup.outcome] : statusMessage(state);
-  const priorRestoration = startup || (result?.reason === "pending-restoration" ? startupRestoration : undefined);
-  const remaining = result?.restoration?.remaining ?? priorRestoration?.remaining ?? [];
-  const failed = state === "request-error" || result?.outcome === "failed" || result?.restoration?.outcome === "restore-failed"
+  const remaining = result?.restoration?.remaining ?? result?.pendingRecovery?.remaining ?? startup?.remaining ?? [];
+  const failed = operation?.outcome === "request-error" || result?.outcome === "failed" || result?.restoration?.outcome === "restore-failed"
     || startup?.outcome === "restore-failed";
   const unknown = result?.restoration?.outcome === "unknown";
   const deferred = startup?.outcome === "deferred";
@@ -75,7 +71,7 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
       variant={variant}
       icon={message ? (state === "pending" ? <Loader2 className="animate-spin" /> : <Icon />) : null}
       actions={showLog && (
-        <Button variant="outline" size="sm" onClick={onShowLog} aria-haspopup="dialog">
+        <Button variant="outline" size="sm" onClick={() => onShowLog(operation?.operationId ?? startup?.operationId)} aria-haspopup="dialog">
           查看运行日志
         </Button>
       )}

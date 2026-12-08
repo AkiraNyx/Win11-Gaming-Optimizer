@@ -1,7 +1,7 @@
 export interface QuickOptimizationResult {
-  outcome: "applied" | "no-pressure" | "no-eligible-process" | "sample-unavailable" | "failed";
-  reason?: "independent-worker-unavailable" | "pending-restoration";
-  mode?: "recoverable";
+  outcome: "applied" | "no-pressure" | "no-eligible-process" | "no-applicable-adjustment" | "sample-unavailable" | "failed";
+  reason?: "pending-restoration";
+  pendingRecovery?: { outcome: "restore-failed"; remaining: QuickOptimizationRestoreStatus["remaining"] };
   cpuPercent: number | null;
   availableMB: number | null;
   memoryPressure: boolean;
@@ -10,6 +10,7 @@ export interface QuickOptimizationResult {
   adjustments: Array<{ name: string; pid: number; cpu: boolean; memory: boolean }>;
   durationSeconds: number;
   operationId?: string;
+  restorationPending?: boolean;
 }
 
 export interface QuickOptimizationRestoreStatus {
@@ -20,13 +21,15 @@ export interface QuickOptimizationRestoreStatus {
 export interface QuickOptimizationStartupRestoration {
   outcome: "restored" | "restore-failed" | "deferred";
   remaining: QuickOptimizationRestoreStatus["remaining"];
+  operationId?: string;
 }
 
 export type QuickOptimizationRestoration = QuickOptimizationRestoreStatus | { outcome: "unknown"; remaining: [] };
 
 export type QuickOptimizationState =
   | (QuickOptimizationResult & { restoration?: QuickOptimizationRestoration })
-  | "pending" | "operation-busy" | "request-error" | null;
+  | { outcome: "request-error"; operationId?: string }
+  | "pending" | "operation-busy" | null;
 
 export interface PerformanceSnapshot {
   timestamp: string;

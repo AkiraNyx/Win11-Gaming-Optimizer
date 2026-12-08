@@ -16,6 +16,9 @@ Assert-That (!(Get-QuickOptimizationPressure $before $after).memoryPressure) 'On
 $missingLoad = @{ UsesProcessorGroups = $false; CpuTotal = 0; CpuIdle = 0; MemoryTotal = 0 }
 $unavailable = Get-QuickOptimizationPressure $missingLoad $missingLoad
 Assert-That ($null -eq $unavailable.cpuPercent -and $null -eq $unavailable.availableMB -and !$unavailable.memoryPressure -and !$unavailable.cpuPressure) 'Missing readings should not be treated as pressure'
+$partial = Get-QuickOptimizationPressure $missingLoad $after
+Assert-That ($partial.availableMB -eq 1024 -and !$partial.memorySampleAvailable -and !$partial.memoryPressure) 'A displayable memory value is insufficient when the first memory sample failed'
+Assert-That ($pressure.memorySampleAvailable -and $pressure.memoryPressure) 'The two valid memory samples must remain available to the worker'
 $grouped = $after.Clone()
 $grouped.UsesProcessorGroups = $true
 $grouped.CpuPercent = 42
@@ -129,7 +132,7 @@ try {
     if ($originalCpuManaged -or $originalMemory -eq 5) {
         $cancelledBeforeWrite = $false
         try {
-            $target.Apply($true, [int[]]@($threadId), [Action]{ throw 'fixture denied before mutation' })
+            $target.Apply($true, [int[]]@($threadId), [Action]{ throw 'fixture denied before mutation' }, $null)
         } catch { $cancelledBeforeWrite = $_.Exception.Message -like '*fixture denied before mutation*' }
         Assert-That ($cancelledBeforeWrite -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Without an apply gate the native callback must reject before changing the test process'
         $journalRejected = $false
@@ -178,6 +181,14 @@ try {
     }
     Assert-That ($target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and $target.IsCpuSystemManaged() -eq $originalCpuManaged) 'Crash recovery must restore both original values'
     Assert-That ($target.Restore()) 'Live cleanup must tolerate changes already recovered'
+
+    $target.Apply($true, [int[]]@($threadId), $null, $null)
+    Assert-That ($target.RestoreCpuAdjustment() -and $target.IsCpuSystemManaged() -eq $originalCpuManaged -and
+        $target.ReadThreadMemoryPriority($threadId) -eq $expectedMemory) 'Restoring CPU must leave the memory adjustment in place'
+    $target.Apply($true, [int[]]@(), $null, $null)
+    Assert-That ($target.RestoreMemoryAdjustment() -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and
+        $target.IsCpuSystemManaged() -eq $expectedCpuManaged) 'Restoring memory must leave the CPU adjustment in place'
+    Assert-That ($target.Restore()) 'Full cleanup must still succeed after separate restoration'
     Write-Output "Native scheduling verified (client=$isClient, CPU adjusted=$($target.CpuApplied), memory adjusted=$($target.MemoryApplied))"
 } finally {
     foreach ($child in $children) {

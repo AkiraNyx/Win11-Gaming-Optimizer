@@ -64,7 +64,7 @@ let runtimeState = {
 
 let activeOperation = null;
 let quickOptimizationWorker = null;
-let latestQuickRestoration = null;
+let latestQuickExecution = null;
 let execState = { operationId: null, operation: null, running: false, phase: "", progress: 0, message: "", log: [], result: null };
 let cleanupFailure = null;
 const inFlightTasks = new Map();
@@ -326,11 +326,15 @@ function assertMutationCapabilities(administrator, secureRuntime, supportedWindo
   if (!secureRuntime) throw new HttpError(503, "Secure runtime storage is required for system changes");
 }
 
-function appendLog(...lines) {
-  execState.log.push(...lines);
-  if (execState.log.length > MAX_LOG_LINES) {
-    execState.log.splice(0, execState.log.length - MAX_LOG_LINES);
+function appendExecutionLog(status, ...lines) {
+  status.log.push(...lines);
+  if (status.log.length > MAX_LOG_LINES) {
+    status.log.splice(0, status.log.length - MAX_LOG_LINES);
   }
+}
+
+function appendLog(...lines) {
+  appendExecutionLog(execState, ...lines);
 }
 
 function isPathInside(basePath, candidatePath) {
@@ -857,7 +861,10 @@ async function recoverQuickOptimizationAtStartup() {
     if (operation) {
       if (result.stderr.trim()) appendLog(`[ERR] ${result.stderr.trim().slice(0, 4096)}`);
       const failed = status.outcome === "restore-failed";
-      finishOperation(operation, failed ? 1 : 0, `Startup restoration: ${status.outcome}`);
+      const message = `Startup restoration: ${status.outcome}`;
+      appendLog(message);
+      finishOperation(operation, failed ? 1 : 0, message, { restoration: status });
+      return { ...status, operationId: operation.id };
     }
     return status;
   } catch (error) {
@@ -866,6 +873,7 @@ async function recoverQuickOptimizationAtStartup() {
     if (operation) {
       appendLog(`[ERR] ${error.message}`);
       finishOperation(operation, 1, "Startup restoration could not be verified");
+      return { outcome: "restore-failed", remaining: [], operationId: operation.id };
     }
     return { outcome: "restore-failed", remaining: [] };
   }
@@ -875,6 +883,7 @@ const QUICK_OPTIMIZE_MESSAGES = new Map([
   ["applied", "Temporary background process adjustments applied"],
   ["no-pressure", "No CPU or memory pressure detected"],
   ["no-eligible-process", "No eligible background process found"],
+  ["no-applicable-adjustment", "No scheduling change could be applied to the eligible background processes"],
   ["sample-unavailable", "CPU and memory load could not be sampled"],
   ["failed", "Quick optimization failed"],
 ]);
@@ -924,9 +933,12 @@ function parseQuickOptimizationResult(contents) {
     const validCoverage = coverage === undefined || (coverage
       && [coverage.scanned, coverage.protected, coverage.eligible].every((value) => Number.isSafeInteger(value) && value >= 0)
       && coverage.protected + coverage.eligible <= coverage.scanned);
+    const validPendingRecovery = result?.reason === "pending-restoration"
+      ? result.outcome === "failed" && isQuickRecoveryStatus(result.pendingRecovery, ["restore-failed"])
+      : result?.reason === undefined && result?.pendingRecovery === undefined;
     if (QUICK_OPTIMIZE_MESSAGES.has(result?.outcome)
-      && (result.reason === undefined || (result.outcome === "failed" && ["independent-worker-unavailable", "pending-restoration"].includes(result.reason)))
-      && (result.mode === undefined || result.mode === "recoverable")
+      && validPendingRecovery
+      && result.operationId === undefined && result.restorationPending === undefined
       && validMetric(result.cpuPercent) && !(result.cpuPercent > 100)
       && validMetric(result.availableMB)
       && validCoverage
@@ -971,12 +983,16 @@ async function cancelQuickOptimizationBeforeApply(reportPath) {
   }
 }
 
+function isQuickRecoveryStatus(result, acceptedOutcomes) {
+  return acceptedOutcomes.includes(result?.outcome) && Array.isArray(result.remaining)
+    && (result.outcome === "restore-failed" || result.remaining.length === 0)
+    && result.remaining.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
+      && Number.isSafeInteger(entry.pid) && entry.pid > 0);
+}
+
 function parseQuickRecoveryStatus(contents, acceptedOutcomes) {
   const result = JSON.parse(contents);
-  if (!acceptedOutcomes.includes(result?.outcome) || !Array.isArray(result.remaining)
-    || (result.outcome !== "restore-failed" && result.remaining.length !== 0)
-    || !result.remaining.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
-      && Number.isSafeInteger(entry.pid) && entry.pid > 0)) throw new Error("Invalid quick restoration report");
+  if (!isQuickRecoveryStatus(result, acceptedOutcomes)) throw new Error("Invalid quick restoration report");
   return result;
 }
 
@@ -1006,14 +1022,14 @@ function spawnQuickOptimizationWorker(script, reportPath) {
   });
 }
 
-async function runQuickOptimization(operation) {
+async function runQuickOptimization(operation, spawnWorker = spawnQuickOptimizationWorker) {
   const script = path.join(SCRIPTS_DIR, "quick-optimize.ps1");
   const reportPath = path.join(CONFIG_DIR, `quick-optimization-${operation.id}.json`);
   const diagnosticPath = `${reportPath}.log`;
-  const child = spawnQuickOptimizationWorker(script, reportPath);
-  const worker = { reportPath, reported: false, operationId: operation.id, restoration: null, adjustments: [] };
+  const child = spawnWorker(script, reportPath);
+  const status = execState;
+  const worker = { reportPath, reported: false };
   quickOptimizationWorker = worker;
-  latestQuickRestoration = worker;
   const closed = new Promise((resolve) => child.once("close", resolve));
   let keepCancellationGate = false;
   let diagnosticOffset = 0;
@@ -1025,16 +1041,12 @@ async function runQuickOptimization(operation) {
       diagnosticOffset = contents.length;
       if (!messages) return;
       console.error("[quick-optimize worker]", messages);
-      if (execState.operationId === operation.id) appendLog(`[ERR] ${messages}`);
+      appendExecutionLog(status, `[ERR] ${messages}`);
     } catch (error) {
       console.error("[quick-optimize diagnostics]", error);
     }
   };
-  const trackRestoration = (result) => {
-    worker.restoration = { outcome: "restoring", remaining: [] };
-    worker.adjustments = result.adjustments;
-    return { ...result, operationId: operation.id };
-  };
+  const trackRestoration = (result) => ({ ...result, restorationPending: true });
   const report = (async () => {
     try {
       const result = await readQuickOptimizationResult(child, reportPath);
@@ -1046,34 +1058,57 @@ async function runQuickOptimization(operation) {
       worker.reported = true;
       return result;
     } catch (error) {
-      appendLog(`[ERR] ${error.message}`);
+      appendExecutionLog(status, `[ERR] ${error.message}`);
       let cancelled = false;
       try {
         cancelled = await cancelQuickOptimizationBeforeApply(reportPath);
       } catch (gateError) {
-        appendLog(`[ERR] Unable to confirm quick optimization cancellation: ${gateError.message}`);
+        appendExecutionLog(status, `[ERR] Unable to confirm quick optimization cancellation: ${gateError.message}`);
       }
       if (cancelled) {
         // The launcher may exit before a delayed PowerShell worker. Keep the cancellation decision.
         keepCancellationGate = true;
         worker.reported = true;
-        await terminateProcessTree(child).catch((cleanupError) => appendLog(`[ERR] ${cleanupError.message}`));
+        await terminateProcessTree(child).catch((cleanupError) => appendExecutionLog(status, `[ERR] ${cleanupError.message}`));
         throw error;
       }
       return trackRestoration({ outcome: "failed", cpuPercent: null, availableMB: null, cpuPressure: false,
         memoryPressure: false, adjustments: [], durationSeconds: 0 });
     }
-  })().finally(recordDiagnostics);
+  })().finally(recordDiagnostics).then((workerResult) => {
+    const result = { ...workerResult, operationId: operation.id };
+    const message = QUICK_OPTIMIZE_MESSAGES.get(result.outcome);
+    appendExecutionLog(status, message);
+    const code = result.outcome === "failed" ? 1 : 0;
+    if (result.restorationPending && activeOperation?.id === operation.id) {
+      activeOperation = null;
+      status.phase = "restoring";
+      status.message = "Waiting for quick optimization restoration";
+      status.result = { ...result, exitCode: code, restoration: { outcome: "restoring", remaining: [] } };
+    } else {
+      finishOperation(operation, code, message, result);
+    }
+    return result;
+  });
   worker.completed = Promise.allSettled([report, closed]).then(async () => {
     try {
       await recordDiagnostics();
-      if (worker.restoration) {
+      if (status.result?.restorationPending) {
+        let restoration;
         try {
-          worker.restoration = await readQuickRestorationStatus(reportPath);
+          restoration = await readQuickRestorationStatus(reportPath);
         } catch (error) {
-          if (execState.operationId === operation.id) appendLog(`[ERR] ${error.message}`);
-          worker.restoration = { outcome: "restore-failed", remaining: worker.adjustments.map(({ name, pid }) => ({ name, pid })) };
+          appendExecutionLog(status, `[ERR] ${error.message}`);
+          restoration = { outcome: "restore-failed", remaining: status.result.adjustments.map(({ name, pid }) => ({ name, pid })) };
         }
+        const failed = restoration.outcome === "restore-failed";
+        const message = failed ? "Some quick optimization adjustments could not be restored" : "Quick optimization adjustments restored";
+        appendExecutionLog(status, `${failed ? "[ERR]" : "[OK]"} ${message}`);
+        finishExecutionStatus(status, failed ? 1 : status.result.exitCode, message, {
+          ...status.result,
+          restorationPending: false,
+          restoration,
+        });
       }
       await Promise.allSettled(["", ".tmp", ".log", ".gate", ".active", ".active.tmp", ".restore", ".restore.tmp", ".release"]
         .filter((suffix) => suffix !== ".gate" || !keepCancellationGate)
@@ -1124,17 +1159,22 @@ function beginOperation(name, initialMessage, requestedId) {
   const operation = { id: normalizeOperationId(requestedId), name };
   activeOperation = operation;
   execState = { operationId: operation.id, operation: name, running: true, phase: name, progress: 5, message: initialMessage, log: [], result: null };
+  if (name === "quick-optimize") latestQuickExecution = execState;
   return operation;
+}
+
+function finishExecutionStatus(status, code, message, result) {
+  status.running = false;
+  status.phase = code === 0 ? "done" : "error";
+  status.progress = code === 0 ? 100 : status.progress;
+  status.message = message;
+  status.result = { ...result, exitCode: code };
 }
 
 function finishOperation(operation, code, message, result = null) {
   if (!activeOperation || activeOperation.id !== operation.id) return false;
   activeOperation = null;
-  execState.running = false;
-  execState.phase = code === 0 ? "done" : "error";
-  execState.progress = code === 0 ? 100 : execState.progress;
-  execState.message = message;
-  execState.result = result ? { ...result, exitCode: code } : { exitCode: code };
+  finishExecutionStatus(execState, code, message, result);
   return true;
 }
 
@@ -1299,11 +1339,13 @@ async function handleAPI(req, res, url, monitor) {
   }
 
   if (url.pathname === "/api/status" && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
     const requestedOperationId = url.searchParams.get("operationId");
-    if (requestedOperationId && requestedOperationId !== execState.operationId) {
+    const status = requestedOperationId && requestedOperationId === latestQuickExecution?.operationId ? latestQuickExecution : execState;
+    if (requestedOperationId && requestedOperationId !== status.operationId) {
       throw new HttpError(409, "Operation status is no longer available");
     }
-    json(res, 200, execState);
+    json(res, 200, status);
     return;
   }
 
@@ -1381,15 +1423,12 @@ async function handleAPI(req, res, url, monitor) {
     const operation = beginOperation("quick-optimize", "Checking CPU and memory pressure...");
     if (!operation) throw new HttpError(409, `Another operation is running: ${activeOperation.name}`);
     try {
-      const result = await runQuickOptimization(operation);
-      const message = QUICK_OPTIMIZE_MESSAGES.get(result.outcome);
-      appendLog(message);
-      finishOperation(operation, result.outcome === "failed" ? 1 : 0, message, result);
-      json(res, 200, result);
+      json(res, 200, await runQuickOptimization(operation));
     } catch (error) {
       appendLog(`[ERR] ${error.message}`);
       finishOperation(operation, 1, QUICK_OPTIMIZE_MESSAGES.get("failed"));
-      throw error;
+      console.error("[server]", error);
+      json(res, 500, { error: error.message || "Internal server error", operationId: operation.id });
     }
     return;
   }
@@ -1397,10 +1436,11 @@ async function handleAPI(req, res, url, monitor) {
   const quickStatus = url.pathname.match(/^\/api\/quick-optimize\/([0-9a-f-]+)$/i);
   if (quickStatus && req.method === "GET") {
     res.setHeader("Cache-Control", "no-store");
-    if (latestQuickRestoration?.operationId !== quickStatus[1] || !latestQuickRestoration.restoration) {
+    const result = latestQuickExecution?.result;
+    if (latestQuickExecution?.operationId !== quickStatus[1] || typeof result?.restorationPending !== "boolean") {
       throw new HttpError(404, "Quick optimization restoration status is unavailable");
     }
-    json(res, 200, latestQuickRestoration.restoration);
+    json(res, 200, result.restoration);
     return;
   }
 
@@ -1668,8 +1708,11 @@ function createCloseHandler(server, monitor) {
         server.close((error) => error ? reject(error) : resolve());
       })
       : Promise.resolve();
-    closePromise = Promise.all([closeServer, closeMonitor, terminateAllPowerShellTrees(), requestQuickRestoration(quickOptimizationWorker)])
-      .then(() => undefined);
+    closePromise = Promise.allSettled([closeServer, closeMonitor, terminateAllPowerShellTrees(), requestQuickRestoration(quickOptimizationWorker)])
+      .then((results) => {
+        const errors = results.filter(({ status }) => status === "rejected").map(({ reason }) => reason);
+        if (errors.length) throw new AggregateError(errors, "Unable to close all optimizer operations");
+      });
     return closePromise;
   };
 }
@@ -1774,8 +1817,10 @@ module.exports = {
   get SECURE_RUNTIME() { return runtimeState.secureRuntime; },
   get SUPPORTED_WINDOWS_11() { return runtimeState.supportedWindows11; },
   assertMutationCapabilities,
+  beginOperation,
   buildScriptCommand,
   buildChildEnvironment,
+  createCloseHandler,
   createServer,
   getRuntimePayload,
   initializeRuntime,
@@ -1791,6 +1836,7 @@ module.exports = {
   STOP_MEM_REDUCT_COMMAND,
   spawnQuickOptimizationWorker,
   resolveChangesFile,
+  runQuickOptimization,
   runPowerShell,
   runSingleFlight,
   startServer,

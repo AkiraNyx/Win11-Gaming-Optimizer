@@ -69,11 +69,13 @@ export default function Home() {
   const [quickOptimization, setQuickOptimization] = useState<QuickOptimizationState>(null);
   const quickOptimizeInFlight = useRef(false);
   const quickResult = typeof quickOptimization === "object" ? quickOptimization : null;
-  const activeQuickOperationId = quickResult?.restoration ? undefined : quickResult?.operationId;
+  const activeQuickOperationId = quickResult && quickResult.outcome !== "request-error"
+    && quickResult.restorationPending && !quickResult.restoration ? quickResult.operationId : undefined;
   const quickOptimizePending = quickOptimization === "pending" || (!!activeQuickOperationId && quickResult?.outcome === "failed");
   const quickOptimizeBusy = quickOptimizePending || !!activeQuickOperationId;
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [runtimeLogOpen, setRuntimeLogOpen] = useState(false);
+  const [runtimeLogOperationId, setRuntimeLogOperationId] = useState<string>();
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [discardConfigOpen, setDiscardConfigOpen] = useState(false);
   const [pendingPreset, setPendingPreset] = useState<Exclude<ConfigPresetLevel, "custom"> | null>(null);
@@ -230,8 +232,9 @@ export default function Home() {
     setImportOpen(true);
   };
 
-  const openRuntimeLog = () => {
+  const openRuntimeLog = (operationId?: string) => {
     rememberTrigger(runtimeLogTriggerRef);
+    setRuntimeLogOperationId(operationId);
     setRuntimeLogOpen(true);
   };
 
@@ -267,7 +270,7 @@ export default function Home() {
     const finish = (restoration: QuickOptimizationRestoration) => {
       if (controller.signal.aborted) return;
       setQuickOptimization(previous => (
-        typeof previous === "object" && previous?.operationId === activeQuickOperationId
+        typeof previous === "object" && previous && previous.outcome !== "request-error" && previous.operationId === activeQuickOperationId
           ? { ...previous, restoration }
           : previous
       ));
@@ -323,17 +326,22 @@ export default function Home() {
         setQuickOptimization("operation-busy");
         return;
       }
-      if (!response.ok) throw new Error("Quick optimization request failed");
+      if (!response.ok) {
+        const error = await response.json().catch(() => null) as { operationId?: unknown } | null;
+        const operationId = typeof error?.operationId === "string" ? error.operationId : undefined;
+        setQuickOptimization({ outcome: "request-error", operationId });
+        return;
+      }
       const result: QuickOptimizationResult = await response.json();
       if (!Array.isArray(result?.adjustments)
-        || !["applied", "no-pressure", "no-eligible-process", "sample-unavailable", "failed"].includes(result.outcome)) {
+        || !["applied", "no-pressure", "no-eligible-process", "no-applicable-adjustment", "sample-unavailable", "failed"].includes(result.outcome)) {
         throw new Error("Invalid quick optimization response");
       }
-      setQuickOptimization(result.outcome === "applied" && !result.operationId
+      setQuickOptimization((result.outcome === "applied" || result.restorationPending) && !(result.restorationPending && result.operationId)
         ? { ...result, restoration: { outcome: "unknown", remaining: [] } }
         : result);
     } catch {
-      setQuickOptimization("request-error");
+      setQuickOptimization({ outcome: "request-error" });
     } finally {
       quickOptimizeInFlight.current = false;
     }
@@ -480,7 +488,7 @@ export default function Home() {
           <Sidebar
             activeCategory={activeCategory}
             onSelect={setActiveCategory}
-            onShowLog={openRuntimeLog}
+            onShowLog={() => openRuntimeLog()}
             changeCounts={categoryChangeCounts}
             hardware={hardware}
             logOpen={runtimeLogOpen}
@@ -519,7 +527,7 @@ export default function Home() {
         <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImport={importConfig} onReturnFocus={() => returnFocus(importTriggerRef)} />
         <OptimizeDialog open={optimizeOpen} onOpenChange={setOptimizeOpen} config={config} preset={activePreset} hardware={hardware} onComplete={handleOptimizationComplete} onReturnFocus={() => returnFocus(optimizeTriggerRef)} />
         <RestoreDialog open={restoreOpen} onOpenChange={setRestoreOpen} availability={restoreAvailability} onRefreshAvailability={refreshRestoreAvailability} onComplete={handleStatusRefreshComplete} onReturnFocus={() => returnFocus(restoreTriggerRef)} />
-        <RuntimeLogDialog open={runtimeLogOpen} onOpenChange={setRuntimeLogOpen} onReturnFocus={() => returnFocus(runtimeLogTriggerRef)} />
+        <RuntimeLogDialog open={runtimeLogOpen} operationId={runtimeLogOperationId} onOpenChange={setRuntimeLogOpen} onReturnFocus={() => returnFocus(runtimeLogTriggerRef)} />
         <UninstallDialog open={uninstallOpen} onOpenChange={setUninstallOpen} availability={restoreAvailability} disabledReason={restoreDisabledReason} onRefreshAvailability={refreshRestoreAvailability} onComplete={handleStatusRefreshComplete} onReturnFocus={() => returnFocus(uninstallTriggerRef)} />
         <Dialog open={presetOpen} onOpenChange={setPresetOpen}>
           <DialogContent

@@ -17,6 +17,7 @@ interface ExecutionStatus {
 
 interface RuntimeLogDialogProps {
   open: boolean;
+  operationId?: string;
   onOpenChange: (open: boolean) => void;
   onReturnFocus?: () => void;
 }
@@ -36,7 +37,7 @@ function getLogLineClass(line: string) {
   return "text-gray-300";
 }
 
-export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeLogDialogProps) {
+export function RuntimeLogDialog({ open, operationId, onOpenChange, onReturnFocus }: RuntimeLogDialogProps) {
   const [status, setStatus] = useState<ExecutionStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -49,6 +50,7 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
     const controller = new AbortController();
     let requestInFlight = false;
     let loaded = false;
+    const path = operationId ? `/api/status?operationId=${encodeURIComponent(operationId)}` : "/api/status";
     followLogRef.current = true;
     setStatus(null);
     setLoading(true);
@@ -58,18 +60,19 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
       if (requestInFlight) return;
       requestInFlight = true;
       try {
-        const response = await apiFetch("/api/status", { signal: controller.signal });
+        const response = await apiFetch(path, { signal: controller.signal });
         if (!response.ok) throw new Error("Status API unavailable");
         const nextStatus = await response.json() as ExecutionStatus;
+        if (controller.signal.aborted) return;
         setStatus(nextStatus);
         setError("");
-      } catch (loadError) {
-        if (!(loadError instanceof DOMException && loadError.name === "AbortError")) {
+      } catch {
+        if (!controller.signal.aborted) {
           setError("无法读取运行日志，请稍后重试。");
         }
       } finally {
         requestInFlight = false;
-        if (!loaded) {
+        if (!controller.signal.aborted && !loaded) {
           loaded = true;
           setLoading(false);
         }
@@ -82,7 +85,7 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
       controller.abort();
       window.clearInterval(interval);
     };
-  }, [open]);
+  }, [open, operationId]);
 
   const operationLabel = status?.operation
     ? OPERATION_LABELS[status.operation] ?? status.operation
@@ -104,11 +107,11 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><Terminal className="size-5" />运行日志</DialogTitle>
-          <DialogDescription>显示本次服务启动后最近一次系统操作的输出。</DialogDescription>
+          <DialogDescription>{operationId ? "显示此系统操作的输出。" : "显示本次服务启动后最近一次系统操作的输出。"}</DialogDescription>
         </DialogHeader>
         <div className="min-w-0 space-y-3">
           <div className="flex items-center justify-between gap-3 text-sm">
-            <span className="truncate text-muted-foreground">最近操作：<span className="text-foreground">{operationLabel}</span></span>
+            <span className="truncate text-muted-foreground">{operationId ? "本次操作" : "最近操作"}：<span className="text-foreground">{operationLabel}</span></span>
             {status?.operation ? <Badge variant={status.phase === "error" ? "destructive" : "outline"}>{stateLabel}</Badge> : null}
           </div>
           {error ? (

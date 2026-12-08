@@ -573,16 +573,20 @@ test("quick optimization reads only the published result and rejects invalid, mi
   await assert.rejects(readQuickOptimizationResult(child, reportPath, 5), /timed out/);
   fs.renameSync(tempPath, reportPath);
   assert.deepEqual(await readQuickOptimizationResult(child, reportPath), result);
-  const denied = { ...result, outcome: "failed", reason: "independent-worker-unavailable", adjustments: [], durationSeconds: 0 };
-  fs.writeFileSync(reportPath, JSON.stringify(denied));
-  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), denied);
-  const recoverable = { ...result, mode: "recoverable" };
-  fs.writeFileSync(reportPath, JSON.stringify(recoverable));
-  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), recoverable);
-  const pending = { ...denied, reason: "pending-restoration" };
+  const noAdjustment = { ...result, outcome: "no-applicable-adjustment", adjustments: [], durationSeconds: 0 };
+  fs.writeFileSync(reportPath, JSON.stringify(noAdjustment));
+  assert.deepEqual(await readQuickOptimizationResult(child, reportPath), noAdjustment);
+  const pending = {
+    ...noAdjustment,
+    outcome: "failed",
+    reason: "pending-restoration",
+    pendingRecovery: { outcome: "restore-failed", remaining: [{ name: "Test process", pid: 123 }] },
+  };
   fs.writeFileSync(reportPath, JSON.stringify(pending));
   assert.deepEqual(await readQuickOptimizationResult(child, reportPath), pending);
-  fs.writeFileSync(reportPath, JSON.stringify({ ...result, reason: denied.reason }));
+  fs.writeFileSync(reportPath, JSON.stringify({ ...pending, pendingRecovery: undefined }));
+  await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...pending, pendingRecovery: { outcome: "restored", remaining: [] } }));
   await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
   fs.writeFileSync(reportPath, JSON.stringify({ ...result, adjustments: [] }));
   await assert.rejects(readQuickOptimizationResult(child, reportPath), /invalid result/);
@@ -634,11 +638,77 @@ test("startup quick recovery reports an unreadable journal and preserves it", as
       assert.equal(await app.recoverQuickOptimizationAtStartup(), null);
       const file = path.join(directory, 'quick-optimization-00000000-0000-4000-8000-000000000001.json.recovery');
       fs.writeFileSync(file, 'invalid recovery journal');
-      assert.deepEqual(await app.recoverQuickOptimizationAtStartup(), { outcome: 'restore-failed', remaining: [] });
+      const result = await app.recoverQuickOptimizationAtStartup();
+      assert.equal(result.outcome, 'restore-failed');
+      assert.deepEqual(result.remaining, []);
+      assert.match(result.operationId, /^[0-9a-f-]{36}$/);
       assert.equal(fs.readFileSync(file, 'utf8'), 'invalid recovery journal');
     })().catch((error) => { console.error(error); process.exitCode = 1; });
   `, fixture], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true, timeout: 15_000 });
   assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
+
+test("quick restoration keeps its result and log through another operation and a shutdown error", (context) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick-status-"));
+  context.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const child = spawnSync(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const { EventEmitter } = require("node:events");
+    const app = require("./server");
+    (async () => {
+      const runtime = await app.startServer({ port: 0, openBrowser: false, installShutdownHandlers: false,
+        runtime: { dataDirectory: process.argv[1] } });
+      await app.initializeRuntime();
+      const read = async (pathname) => {
+        const response = await fetch(new URL(pathname, runtime.url), { headers: { [app.SESSION_HEADER]: app.SESSION_TOKEN } });
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      try {
+        const quick = app.beginOperation("quick-optimize", "Sampling");
+        const targets = [{ name: "Test process", pid: 123, cpu: true, memory: false }];
+        const worker = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, unref() {} });
+        let report;
+        const result = await app.runQuickOptimization(quick, (_script, filename) => {
+          report = filename;
+          fs.writeFileSync(report, JSON.stringify({ outcome: "applied", cpuPercent: 90, availableMB: 4000,
+            cpuPressure: true, memoryPressure: false, adjustments: targets, durationSeconds: 45 }));
+          return worker;
+        });
+        assert.deepEqual({ operationId: result.operationId, restorationPending: result.restorationPending },
+          { operationId: quick.id, restorationPending: true });
+        const statusRoute = "/api/status?operationId=" + quick.id;
+        assert.equal((await read(statusRoute)).phase, "restoring");
+        assert.equal(runtime.busy, false);
+        const other = app.beginOperation("resource", "Reading a different operation");
+        assert.equal((await read("/api/status")).operationId, other.id);
+
+        const monitor = { close: async () => { throw new Error("Other cleanup failed"); } };
+        const close = app.createCloseHandler({ listening: false }, monitor);
+        let shutdownSettled = false;
+        const shutdown = assert.rejects(close(), /Unable to close all optimizer operations/).finally(() => { shutdownSettled = true; });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(shutdownSettled, false);
+
+        const restoration = { outcome: "restore-failed", remaining: [{ name: targets[0].name, pid: targets[0].pid }] };
+        fs.writeFileSync(report + ".log", "Test restoration diagnostic");
+        fs.writeFileSync(report + ".restore", JSON.stringify(restoration));
+        worker.emit("close");
+        await shutdown;
+        const status = await read(statusRoute);
+        assert.equal(status.phase, "error");
+        assert.equal(status.running, false);
+        assert.deepEqual(status.result.restoration, restoration);
+        assert.ok(status.log.includes("[ERR] Test restoration diagnostic"));
+        assert.deepEqual(await read("/api/quick-optimize/" + quick.id), restoration);
+        assert.equal((await read("/api/status")).operationId, other.id);
+      } finally {
+        await runtime.close();
+      }
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `, fixture], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true, timeout: 12_000 });
+  assert.equal(child.status, 0, child.stderr || child.error?.message);
 });
 
 test("PowerShell descendant cleanup baseline", { timeout: 25_000 }, async () => {
