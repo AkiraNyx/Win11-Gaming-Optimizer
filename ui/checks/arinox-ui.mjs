@@ -145,15 +145,17 @@ async function runNoticeChecks(page) {
   const ampleMemory = {
     physicalLevel: 'normal', physicalReason: 'available', lowMemory: false,
     totalBytes: 16 * gib, availableBytes: 8 * gib, previousAvailableBytes: 8.1 * gib, availableRatio: 0.5,
-    thresholdBytes: 2.4 * gib, recoveryThresholdBytes: 2.775 * gib,
+    thresholdBytes: Math.ceil(2.4 * gib), sustainedThresholdBytes: 2.5 * gib, recoveryThresholdBytes: 2.875 * gib,
     pagesInputPerSecond: 2400, pagesOutputPerSecond: 1400,
     commitLevel: 'normal', commitChargeBytes: 7 * gib, commitLimitBytes: 24 * gib,
     commitHeadroomBytes: 17 * gib, commitUsageRatio: 7 / 24, eligibleProcessCount: null,
   };
   const pressuredMemory = {
     ...ampleMemory,
-    physicalLevel: 'high', physicalReason: 'windows-low-and-sustained', lowMemory: true,
-    availableBytes: 1.25 * gib, previousAvailableBytes: 1.5 * gib, availableRatio: 1.25 / 16, eligibleProcessCount: 1,
+    physicalLevel: 'high', physicalReason: 'sustained-low-supply',
+    availableBytes: Math.round(2.4 * gib), previousAvailableBytes: Math.round(2.45 * gib), availableRatio: 2.4 / 16,
+    commitChargeBytes: Math.round(19.2 * gib), commitHeadroomBytes: Math.round(4.8 * gib), commitUsageRatio: 0.8,
+    eligibleProcessCount: 1,
   };
   const tests = [
     { outcome: 'no-pressure', tone: 'info', message: '无需调整', token: '--ax-color-accent-text' },
@@ -246,12 +248,14 @@ async function runNoticeChecks(page) {
 
         if (test.outcome === 'applied' && theme === 'day') {
           await result.getByText('异常结束后，下次在同一用户会话启动时会尝试恢复。', { exact: false }).waitFor();
+          await result.getByText('两次采样都达到持续低可用内存的调度条件。', { exact: false }).waitFor();
           await result.getByText('本次已临时降低线程内存优先级。', { exact: false }).waitFor();
           const details = result.locator('details');
           const summary = details.locator('summary');
           assert.equal(await details.getAttribute('open'), null);
           await summary.press('Enter');
           await details.getByText('TestBackgroundApp（PID 701）', { exact: true }).waitFor();
+          await details.getByText('持续低可用内存阈值', { exact: true }).waitFor();
           await details.getByText('CPU 节能调度、降低线程内存优先级', { exact: false }).waitFor();
           await page.screenshot({ path: path.join(artifacts, 'notice-applied-day.png'), fullPage: true });
           await summary.press('Space');
@@ -311,7 +315,9 @@ async function runNoticeChecks(page) {
     assert.equal(await quick.getAttribute('aria-busy'), 'false');
 
     test = { outcome: 'no-pressure', memoryDiagnostics: {
-      ...pressuredMemory, physicalLevel: 'warning', physicalReason: 'sustained-low',
+      ...ampleMemory, physicalLevel: 'warning', physicalReason: 'sustained-low',
+      totalBytes: 32 * gib, availableBytes: 3.5 * gib, previousAvailableBytes: 3.75 * gib, availableRatio: 3.5 / 32,
+      thresholdBytes: 4 * gib, recoveryThresholdBytes: 4.375 * gib,
       lowMemory: null, pagesInputPerSecond: 0, pagesOutputPerSecond: null, eligibleProcessCount: null,
     } };
     await quick.click();

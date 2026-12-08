@@ -44,6 +44,27 @@ $notificationOnly = Get-QuickOptimizationPressure $normalBefore $normalAfter
 Assert-That ($notificationOnly.memoryDiagnostics.physicalLevel -eq 'Warning' -and !$notificationOnly.memoryPressure) 'The native signal alone must not broaden the two-sample availability threshold'
 $normalAfter.LowMemory = $false
 
+$reportedLow = $normalBefore.Clone()
+$reportedLow.MemoryTotal = [long]15.4GB
+$reportedLow.MemoryAvailable = [long]2.4GB
+$reportedLow.CommitCharge = 32GB
+$reportedLow.CommitLimit = 40GB
+$sustained = Get-QuickOptimizationPressure $reportedLow $reportedLow
+Assert-That ($sustained.memoryPressure -and !$sustained.cpuPressure -and $sustained.memoryDiagnostics.physicalReason -eq 'sustained-low-supply' -and
+    $sustained.memoryDiagnostics.sustainedThresholdBytes -eq 2.5GB -and $sustained.memoryDiagnostics.commitUsageRatio -eq 0.8) 'Two 2.4 GiB readings with 15.4 GiB usable and 80 percent commit should be schedulable without the native notification'
+$aboveSustained = $reportedLow.Clone()
+$aboveSustained.MemoryAvailable = 2.5GB + 1
+$briefSustained = Get-QuickOptimizationPressure $aboveSustained $reportedLow
+Assert-That (!$briefSustained.memoryPressure -and $briefSustained.memoryDiagnostics.physicalReason -eq 'brief-low') 'A single reading below the sustained threshold should only warn'
+$reportedLow.LowMemory = $null
+$reportedLow.MemoryAvailable = 2.5GB
+Assert-That ((Get-QuickOptimizationPressure $reportedLow $reportedLow).memoryPressure) 'The exact sustained threshold is actionable with complete physical readings and no notification data'
+$changedCapacity = $reportedLow.Clone()
+$changedCapacity.MemoryTotal = 16GB
+Assert-That ((Get-QuickOptimizationPressure $changedCapacity $reportedLow).memoryDiagnostics.physicalLevel -eq 'unknown') 'A capacity change between readings should not establish sustained pressure'
+$aboveSustained.MemoryAvailable = 2.5GB + 384MB
+Assert-That ((Get-QuickOptimizationPressure $reportedLow $aboveSustained).memoryDiagnostics.recoveryThresholdBytes -eq $aboveSustained.MemoryAvailable) 'Recovery on this capacity must use the higher sustained threshold'
+
 $commitOnlySample = $normalAfter.Clone()
 $commitOnlySample.CommitCharge = 31.75GB
 $commitOnlySample.CommitLimit = 32GB
@@ -87,12 +108,13 @@ $zero = Get-QuickOptimizationPressure $near $near
 Assert-That ($zero.memoryPressure -and $zero.memorySampleAvailable -and $null -ne $zero.availableMB -and
     $zero.availableMB -eq 0 -and $zero.memoryDiagnostics.availableRatio -eq 0) 'Zero available RAM is a valid physical reading'
 
-foreach ($capacity in @(@{ Total = 8GB; Threshold = 8GB * 0.15 }, @{ Total = 64GB; Threshold = 4GB })) {
+foreach ($capacity in @(@{ Total = 8GB; Threshold = 8GB * 0.15; Sustained = 8GB * 0.17 }, @{ Total = 64GB; Threshold = 4GB; Sustained = 2.5GB })) {
     $sized = $normalBefore.Clone()
     $sized.MemoryTotal = $capacity.Total
     $sized.MemoryAvailable = 6GB
     $diagnostics = (Get-QuickOptimizationPressure $sized $sized).memoryDiagnostics
     Assert-That ([math]::Abs($diagnostics.thresholdBytes - $capacity.Threshold) -lt 1) "Expected the 15% / 4 GiB threshold for $($capacity.Total) bytes"
+    Assert-That ([math]::Abs($diagnostics.sustainedThresholdBytes - $capacity.Sustained) -lt 1) "Expected the 17% / 2.5 GiB threshold for $($capacity.Total) bytes"
 }
 
 $recovering = $normalBefore.Clone()

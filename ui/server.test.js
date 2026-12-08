@@ -523,8 +523,8 @@ test("a failed performance sample recovers with a new worker", async (context) =
   assert.deepEqual(await refresh, result);
 });
 
-test("the Windows quick optimization launcher delivers its report separately from diagnostics", { timeout: 12_000 }, async (context) => {
-  const { readQuickOptimizationResult, spawnQuickOptimizationWorker } = require("./server");
+test("the Windows quick optimization launcher runs without a console and publishes separate reports", { timeout: 12_000 }, async (context) => {
+  const { POWERSHELL_EXE, readQuickOptimizationResult, spawnQuickOptimizationWorker } = require("./server");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick ' &%-"));
   const script = path.join(directory, "report.ps1");
   const reportPath = path.join(directory, "result.json");
@@ -532,7 +532,9 @@ test("the Windows quick optimization launcher delivers its report separately fro
   fs.writeFileSync(script, [
     "param([int]$OwnerProcessId, [string]$ReportPath)",
     `if ($OwnerProcessId -ne ${process.pid}) { throw 'Unexpected owner process ID' }`,
-    "[IO.File]::WriteAllText(\"$ReportPath.log\", 'fixture diagnostic')",
+    "Add-Type -Name ConsoleProbe -Namespace QuickOptimizeFixture -MemberDefinition '[System.Runtime.InteropServices.DllImport(\"kernel32.dll\")] public static extern System.IntPtr GetConsoleWindow();'",
+    "if ([QuickOptimizeFixture.ConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero) { throw 'The worker has an attached console' }",
+    '[IO.File]::WriteAllText("$ReportPath.log", "$PID fixture diagnostic")',
     `[IO.File]::WriteAllText("$ReportPath.tmp", '${JSON.stringify(report)}')`,
     '[IO.File]::Move("$ReportPath.tmp", $ReportPath)',
   ].join("\r\n"));
@@ -543,15 +545,17 @@ test("the Windows quick optimization launcher delivers its report separately fro
     fs.rmdirSync(directory);
   });
   const [actual, [code]] = await Promise.all([readQuickOptimizationResult(child, reportPath, 8_000), once(child, "close")]);
+  assert.equal(child.spawnfile, POWERSHELL_EXE);
   assert.equal(code, 0);
   assert.deepEqual(actual, report);
-  assert.equal(fs.readFileSync(`${reportPath}.log`, "utf8"), "fixture diagnostic");
+  assert.equal(fs.readFileSync(`${reportPath}.log`, "utf8"), `${child.pid} fixture diagnostic`);
 });
 
 const quickMemoryFixture = {
   physicalLevel: "high", physicalReason: "windows-low-and-sustained", lowMemory: true,
   totalBytes: 16 * 1024 ** 3, availableBytes: 1000 * 1024 ** 2, previousAvailableBytes: 1250 * 1024 ** 2, availableRatio: 1000 / 16384,
-  thresholdBytes: 16 * 1024 ** 3 * 0.15, recoveryThresholdBytes: 16 * 1024 ** 3 * 0.15 + 384 * 1024 ** 2,
+  thresholdBytes: Math.ceil(16 * 1024 ** 3 * 0.15), sustainedThresholdBytes: 2.5 * 1024 ** 3,
+  recoveryThresholdBytes: 2.5 * 1024 ** 3 + 384 * 1024 ** 2,
   pagesInputPerSecond: 0, pagesOutputPerSecond: null,
   commitLevel: "high", commitChargeBytes: 23 * 1024 ** 3, commitLimitBytes: 22 * 1024 ** 3,
   commitHeadroomBytes: -(1024 ** 3), commitUsageRatio: 23 / 22, eligibleProcessCount: 1,
@@ -587,10 +591,15 @@ test("quick optimization reads only the published result and rejects invalid, mi
   const measured = { ...result, memoryDiagnostics: quickMemoryFixture };
   fs.writeFileSync(reportPath, JSON.stringify(measured));
   assert.deepEqual(await readReport(), measured);
+  const sustained = { ...result, memoryDiagnostics: {
+    ...quickMemoryFixture, physicalReason: "sustained-low-supply", lowMemory: false,
+  } };
+  fs.writeFileSync(reportPath, JSON.stringify(sustained));
+  assert.deepEqual(await readReport(), sustained);
   for (const altered of [
     { physicalLevel: "normal", physicalReason: "available" },
     { availableRatio: 1.01 }, { lowMemory: 0 }, { pagesInputPerSecond: -1 },
-    { pagesOutputPerSecond: undefined }, { eligibleProcessCount: 13 },
+    { pagesOutputPerSecond: undefined }, { eligibleProcessCount: 13 }, { sustainedThresholdBytes: -1 },
   ]) {
     fs.writeFileSync(reportPath, JSON.stringify({ ...result, memoryDiagnostics: { ...quickMemoryFixture, ...altered } }));
     await assert.rejects(readReport(), /invalid result/);
