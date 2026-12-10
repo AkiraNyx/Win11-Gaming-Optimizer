@@ -2,11 +2,14 @@
 
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
+const { EventEmitter, once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const { PassThrough } = require("node:stream");
 const test = require("node:test");
+const { createPerformanceMonitor } = require("./performance-monitor");
 
 const POWERSHELL_TEST_TIMEOUT_MS = 15_000;
 
@@ -63,16 +66,9 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
   assert.ok(runtimeInfoStart >= 0 && runtimeInfoEnd > runtimeInfoStart);
   const runtimeInfoSource = serverSource.slice(runtimeInfoStart, runtimeInfoEnd);
   assert.match(runtimeInfoSource, /\$OutputEncoding = \[Console\]::OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\);/);
-  const rootSetOwner = serverSource.indexOf('[directory, "/setowner"');
-  const rootReset = serverSource.indexOf('[directory, "/reset"');
-  const rootInheritance = serverSource.indexOf('[directory, "/inheritance:r"');
-  assert.ok(rootSetOwner >= 0 && rootSetOwner < rootReset && rootReset < rootInheritance);
-  const contentsAclStart = serverSource.indexOf('const contents = path.join(directory, "*")');
-  const contentsAclEnd = serverSource.indexOf("assertNoReparsePoints(directory);", contentsAclStart);
-  const contentsAcl = serverSource.slice(contentsAclStart, contentsAclEnd);
-  assert.match(contentsAcl, /S-1-5-32-544:F/);
-  assert.match(contentsAcl, /"\/reset", "\/T"/);
-  assert.doesNotMatch(contentsAcl, /inheritance:r/);
+  assert.match(serverSource, /Directory\]::CreateDirectory\(\$root, \$security\)/);
+  assert.match(serverSource, /Win11Optimizer-Protected/);
+  assert.doesNotMatch(serverSource, /\/setowner|\/inheritance:r/);
   assert.doesNotMatch(serverSource, /killer\.(?:stdout|stderr)\.on/);
 
   const invalidPort = spawnSync(process.execPath, ["-e", "require('./server')"], {
@@ -89,15 +85,25 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
   assert.notEqual(invalidPort.status, 0);
   assert.match(invalidPort.stderr, /PORT must be an integer between 1 and 65535/);
 
-  process.env.PORT = "1";
-  process.env.OPTIMIZER_NO_BROWSER = "1";
-  process.env.WIN11OPT_TEST_MODE = "1";
-  process.env.SystemRoot = path.join(__dirname, "untrusted-system-root");
-  process.env.WINDIR = path.join(__dirname, "untrusted-windir");
-  process.env.SystemDrive = "Z:";
-  process.env.ProgramFiles = "Z:\\Untrusted Program Files";
-  process.env["ProgramFiles(x86)"] = "Z:\\Untrusted Program Files (x86)";
-  process.env.USERPROFILE = "Z:\\Untrusted User";
+  const testEnvironment = {
+    PORT: "1",
+    OPTIMIZER_NO_BROWSER: "1",
+    WIN11OPT_TEST_MODE: "1",
+    SystemRoot: path.join(__dirname, "untrusted-system-root"),
+    WINDIR: path.join(__dirname, "untrusted-windir"),
+    SystemDrive: "Z:",
+    ProgramFiles: "Z:\\Untrusted Program Files",
+    "ProgramFiles(x86)": "Z:\\Untrusted Program Files (x86)",
+    USERPROFILE: "Z:\\Untrusted User",
+  };
+  const originalEnvironment = Object.fromEntries(Object.keys(testEnvironment).map((key) => [key, process.env[key]]));
+  context.after(() => {
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, testEnvironment);
 
   const app = require("./server");
   const runtimeDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-runtime-"));
@@ -163,7 +169,7 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false });
     const appliedManifest = {
       ...changeManifest,
-      RegistryChanges: [{ Status: "Applied" }],
+      RegistryChanges: [{ Id: "registry-1", Sequence: 1, Status: "Applied" }],
     };
     fs.writeFileSync(changeManifestPath, JSON.stringify(appliedManifest), "utf8");
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: true });
@@ -171,12 +177,16 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: true });
     const malformedCanonicalPath = path.join(restoreAvailabilityDirectory, "changes_20260803_120001.json");
     fs.writeFileSync(malformedCanonicalPath, "not-json", "utf8");
-    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: true, invalidCount: 1 });
+    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false, invalidCount: 1, code: "INVALID_RESTORE_HISTORY" });
+    fs.writeFileSync(malformedCanonicalPath, JSON.stringify({ ...changeManifest, ServiceChanges: {} }), "utf8");
+    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false, invalidCount: 1, code: "INVALID_RESTORE_HISTORY" });
+    fs.writeFileSync(malformedCanonicalPath, JSON.stringify({ ...appliedManifest, OperationCount: 1 }), "utf8");
+    assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false, invalidCount: 1, code: "INVALID_RESTORE_HISTORY" });
     fs.unlinkSync(malformedCanonicalPath);
     fs.writeFileSync(changeManifestPath, JSON.stringify({
       ...appliedManifest,
       Status: "Restored",
-      RegistryChanges: [{ Status: "Restored" }],
+      RegistryChanges: [{ Id: "registry-1", Sequence: 1, Status: "Restored" }],
     }), "utf8");
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false });
 
@@ -263,6 +273,25 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.equal(runtimeBody.state, "ready");
     assert.equal(runtimeBody.packageVersion, app.PACKAGE_VERSION);
     assert.equal(runtimeBody.windows.buildNumber, "26100");
+    assert.equal((await request(port, "/api/runtime/retry", { method: "POST" })).status, 401);
+    const retry = await request(port, "/api/runtime/retry", { method: "POST", headers: authHeaders });
+    assert.deepEqual(JSON.parse(retry.body), runtimeBody);
+    assert.equal((await request(port, "/api/quick-optimize/00000000-0000-4000-8000-000000000000", { headers: authHeaders })).status, 404);
+
+    const manualPerformance = { method: "POST", headers: authHeaders };
+    assert.equal((await request(port, "/api/performance/refresh", { method: "POST" })).status, 401);
+    assert.equal((await request(port, "/api/performance/refresh", { ...manualPerformance, body: { sample: 42 } })).status, 400);
+    const initialPerformance = await request(port, "/api/performance", { headers: authHeaders });
+    assert.equal(initialPerformance.status, 200, initialPerformance.body);
+    assert.equal(initialPerformance.headers["cache-control"], "no-store");
+    const refreshedPerformance = await request(port, "/api/performance/refresh", manualPerformance);
+    assert.equal(refreshedPerformance.status, 200, refreshedPerformance.body);
+    const initialSample = JSON.parse(initialPerformance.body);
+    const refreshedSample = JSON.parse(refreshedPerformance.body);
+    assert.ok(Date.parse(refreshedSample.timestamp) >= Date.parse(initialSample.timestamp));
+    assert.ok(refreshedSample.memory.totalMB > 0);
+    assert.ok(Array.isArray(refreshedSample.topProcesses));
+    assert.equal(startedServer.busy, false, "performance sampling must not block closing the app");
 
     const home = await request(port, "/");
     assert.equal(home.status, 200);
@@ -311,6 +340,29 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
       body: { config, operationId: "00000000-0000-4000-8000-000000000001" },
     });
     assert.equal(deniedMutation.status, 503);
+    const unauthenticatedQuickOptimize = await request(port, "/api/quick-optimize", { method: "POST" });
+    assert.equal(unauthenticatedQuickOptimize.status, 401);
+    const quickOptimizeRequest = { method: "POST", headers: authHeaders };
+    for (const body of [{ preset: "balanced" }, { pid: 123 }, { operationId: "anything" }, []]) {
+      const invalidQuickOptimize = await request(port, "/api/quick-optimize", { ...quickOptimizeRequest, body });
+      assert.equal(invalidQuickOptimize.status, 400);
+    }
+    const quickOptimizeWithQuery = await request(port, "/api/quick-optimize?pid=123", quickOptimizeRequest);
+    assert.equal(quickOptimizeWithQuery.status, 400);
+    assert.equal((await request(port, "/api/quick-optimize", quickOptimizeRequest)).status, 503);
+    assert.equal((await request(port, "/api/quick-optimize", { ...quickOptimizeRequest, body: {} })).status, 503);
+    const invalidResourceAction = await request(port, "/api/resource-action", {
+      method: "POST",
+      headers: authHeaders,
+      body: { action: "unknown" },
+    });
+    assert.equal(invalidResourceAction.status, 400);
+    const deniedResourceAction = await request(port, "/api/resource-action", {
+      method: "POST",
+      headers: authHeaders,
+      body: { action: "wslShutdown", operationId: "00000000-0000-4000-8000-000000000002" },
+    });
+    assert.equal(deniedResourceAction.status, 503);
     const emptyUninstall = await request(port, "/api/uninstall", {
       method: "POST",
       headers: authHeaders,
@@ -401,6 +453,332 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
   assert.ok(Date.now() - startedAt < 10_000);
 });
 
+test("manual performance refresh waits for the automatic sample and resumes after a fresh result", async (context) => {
+  const child = Object.assign(new EventEmitter(), { exitCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  const commands = [];
+  const receivedCommand = new EventEmitter();
+  child.stdin.on("data", (data) => {
+    commands.push(data.toString("utf8"));
+    receivedCommand.emit("command");
+  });
+  child.stdin.on("end", () => {
+    child.exitCode = 0;
+    child.emit("close", 0);
+  });
+  const monitor = createPerformanceMonitor(() => child, async () => {}, { intervalMs: 20 });
+  context.after(() => monitor.close());
+  const report = (timestamp) => ({ timestamp, cpu: {}, memory: {}, commit: {}, paging: {}, topProcesses: [] });
+  const deliver = (result) => child.stdout.write(`${JSON.stringify(result)}\n`);
+
+  const automatic = monitor.read();
+  assert.deepEqual(commands, ["sample\n"]);
+  const manual = monitor.refresh();
+  assert.strictEqual(monitor.refresh(), manual);
+  const requestForFresh = once(receivedCommand, "command");
+  const first = report("2026-12-01T07:00:00.000Z");
+  deliver(first);
+  assert.deepEqual(await automatic, first);
+  await requestForFresh;
+  assert.deepEqual(commands, ["sample\n", "sample-now\n"]);
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  assert.deepEqual(commands, ["sample\n", "sample-now\n"]);
+
+  const fresh = report("2026-12-01T07:00:01.000Z");
+  deliver(fresh);
+  assert.deepEqual(await manual, fresh);
+  assert.deepEqual(await monitor.read(), fresh);
+  // The production interval is unref'ed. Keep the fake worker's test alive until its next tick.
+  const resume = new AbortController();
+  const deadline = setTimeout(() => resume.abort(), 2_000);
+  try {
+    await once(receivedCommand, "command", { signal: resume.signal });
+  } finally {
+    clearTimeout(deadline);
+  }
+  assert.deepEqual(commands, ["sample\n", "sample-now\n", "sample\n"]);
+});
+
+test("a failed performance sample recovers with a new worker", async (context) => {
+  const workers = [];
+  const monitor = createPerformanceMonitor(() => {
+    const child = Object.assign(new EventEmitter(), { exitCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    child.stdin.resume();
+    child.stdin.on("end", () => {
+      child.exitCode = 0;
+      child.emit("close", 0);
+    });
+    workers.push(child);
+    return child;
+  }, async () => {}, { intervalMs: 20 });
+  context.after(() => monitor.close());
+
+  const failure = monitor.read();
+  workers[0].stdout.write("invalid\n");
+  await assert.rejects(failure, /JSON|Unexpected token/);
+  const refresh = monitor.refresh();
+  await Promise.resolve();
+  assert.equal(workers.length, 2);
+  const result = { timestamp: "2026-12-01T07:00:00.000Z", cpu: {}, memory: {}, commit: {}, paging: {}, topProcesses: [] };
+  workers[1].stdout.write(`${JSON.stringify(result)}\n`);
+  assert.deepEqual(await refresh, result);
+});
+
+test("the Windows quick optimization launcher runs without a console and publishes separate reports", { timeout: 12_000 }, async (context) => {
+  const { POWERSHELL_EXE, readQuickOptimizationResult, spawnQuickOptimizationWorker } = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick ' &%-"));
+  const script = path.join(directory, "report.ps1");
+  const reportPath = path.join(directory, "result.json");
+  const report = { outcome: "no-pressure", cpuPercent: 24.5, availableMB: 4000, cpuPressure: false, memoryPressure: false, adjustments: [], durationSeconds: 0 };
+  fs.writeFileSync(script, [
+    "param([int]$OwnerProcessId, [string]$ReportPath)",
+    `if ($OwnerProcessId -ne ${process.pid}) { throw 'Unexpected owner process ID' }`,
+    "Add-Type -Name ConsoleProbe -Namespace QuickOptimizeFixture -MemberDefinition '[System.Runtime.InteropServices.DllImport(\"kernel32.dll\")] public static extern System.IntPtr GetConsoleWindow();'",
+    "if ([QuickOptimizeFixture.ConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero) { throw 'The worker has an attached console' }",
+    '[IO.File]::WriteAllText("$ReportPath.log", "$PID fixture diagnostic")',
+    `[IO.File]::WriteAllText("$ReportPath.tmp", '${JSON.stringify(report)}')`,
+    '[IO.File]::Move("$ReportPath.tmp", $ReportPath)',
+  ].join("\r\n"));
+  const child = spawnQuickOptimizationWorker(script, reportPath);
+  context.after(() => {
+    if (child.pid && child.exitCode === null) child.kill();
+    for (const filename of [script, reportPath, `${reportPath}.tmp`, `${reportPath}.log`]) fs.rmSync(filename, { force: true });
+    fs.rmdirSync(directory);
+  });
+  const [actual, [code]] = await Promise.all([readQuickOptimizationResult(child, reportPath, 8_000), once(child, "close")]);
+  assert.equal(child.spawnfile, POWERSHELL_EXE);
+  assert.equal(code, 0);
+  assert.deepEqual(actual, report);
+  assert.equal(fs.readFileSync(`${reportPath}.log`, "utf8"), `${child.pid} fixture diagnostic`);
+});
+
+const quickMemoryFixture = {
+  physicalLevel: "high", physicalReason: "windows-low-and-sustained", lowMemory: true,
+  totalBytes: 16 * 1024 ** 3, availableBytes: 1000 * 1024 ** 2, previousAvailableBytes: 1250 * 1024 ** 2, availableRatio: 1000 / 16384,
+  thresholdBytes: Math.ceil(16 * 1024 ** 3 * 0.15), sustainedThresholdBytes: 2.5 * 1024 ** 3,
+  recoveryThresholdBytes: 2.5 * 1024 ** 3 + 384 * 1024 ** 2,
+  pagesInputPerSecond: 0, pagesOutputPerSecond: null,
+  commitLevel: "high", commitChargeBytes: 23 * 1024 ** 3, commitLimitBytes: 22 * 1024 ** 3,
+  commitHeadroomBytes: -(1024 ** 3), commitUsageRatio: 23 / 22, eligibleProcessCount: 1,
+  fileCacheResidentBytes: 2 * 1024 ** 3, standbyBytes: 768 * 1024 ** 2, nonpagedBytes: 512 * 1024 ** 2,
+};
+
+const reclaimSample = (availableMiB, cacheMiB) => ({
+  availableBytes: availableMiB * 1024 ** 2,
+  commitChargeBytes: 23 * 1024 ** 3,
+  fileCacheResidentBytes: cacheMiB * 1024 ** 2,
+});
+const quickReclaimFixture = {
+  trimAttempts: 2, trimmed: [{ name: "Test process", pid: 123 }], fileCache: "flushed",
+  before: reclaimSample(1000, 2048), after: reclaimSample(2000, 600), followUp: reclaimSample(1750, 700),
+};
+
+test("quick optimization reads only the published result and rejects invalid, missing, or oversized reports", async (context) => {
+  const { readQuickOptimizationResult } = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick-report-"));
+  const reportPath = path.join(directory, "report.json");
+  const tempPath = `${reportPath}.tmp`;
+  context.after(() => {
+    fs.rmSync(reportPath, { force: true });
+    fs.rmSync(tempPath, { force: true });
+    fs.rmdirSync(directory);
+  });
+  const readReport = (timeout, exitCode = null) => readQuickOptimizationResult(
+    Object.assign(new EventEmitter(), { exitCode, signalCode: null }), reportPath, timeout,
+  );
+  const result = {
+    outcome: "applied",
+    cpuPercent: 85,
+    availableMB: 1000,
+    memoryPressure: true,
+    cpuPressure: true,
+    coverage: { scanned: 150, protected: 100, eligible: 12 },
+    adjustments: [{ name: "后台进程", pid: 123, cpu: true, memory: true }],
+    durationSeconds: 45,
+  };
+  fs.writeFileSync(tempPath, JSON.stringify(result));
+  await assert.rejects(readReport(5), /timed out/);
+  fs.renameSync(tempPath, reportPath);
+  assert.deepEqual(await readReport(), result);
+  const measured = { ...result, memoryDiagnostics: quickMemoryFixture };
+  fs.writeFileSync(reportPath, JSON.stringify(measured));
+  assert.deepEqual(await readReport(), measured);
+  const sustained = { ...result, memoryDiagnostics: {
+    ...quickMemoryFixture, physicalReason: "sustained-low-supply", lowMemory: false,
+  } };
+  fs.writeFileSync(reportPath, JSON.stringify(sustained));
+  assert.deepEqual(await readReport(), sustained);
+  for (const altered of [
+    { physicalLevel: "normal", physicalReason: "available" },
+    { availableRatio: 1.01 }, { lowMemory: 0 }, { pagesInputPerSecond: -1 },
+    { pagesOutputPerSecond: undefined }, { eligibleProcessCount: 13 }, { sustainedThresholdBytes: -1 },
+  ]) {
+    fs.writeFileSync(reportPath, JSON.stringify({ ...result, memoryDiagnostics: { ...quickMemoryFixture, ...altered } }));
+    await assert.rejects(readReport(), /invalid result/);
+  }
+  const noAdjustment = { ...result, outcome: "no-applicable-adjustment", adjustments: [], durationSeconds: 0 };
+  fs.writeFileSync(reportPath, JSON.stringify(noAdjustment));
+  assert.deepEqual(await readReport(), noAdjustment);
+  const reclaimed = { ...noAdjustment, outcome: "reclaimed", memoryDiagnostics: quickMemoryFixture, memoryReclaim: quickReclaimFixture };
+  fs.writeFileSync(reportPath, JSON.stringify(reclaimed));
+  assert.deepEqual(await readReport(), reclaimed);
+  const interruptedMeasurement = { ...reclaimed, outcome: "failed", memoryReclaim: {
+    ...quickReclaimFixture, after: null, followUp: null,
+  } };
+  fs.writeFileSync(reportPath, JSON.stringify(interruptedMeasurement));
+  assert.deepEqual(await readReport(), interruptedMeasurement);
+  for (const invalid of [
+    { ...reclaimed, memoryReclaim: undefined },
+    { ...reclaimed, outcome: "no-pressure" },
+    { ...reclaimed, memoryPressure: false, memoryDiagnostics: undefined },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, trimAttempts: 4 } },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, trimmed: [quickReclaimFixture.trimmed[0], quickReclaimFixture.trimmed[0]] } },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, after: null } },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, trimmed: [], fileCache: "failed" } },
+  ]) {
+    fs.writeFileSync(reportPath, JSON.stringify(invalid));
+    await assert.rejects(readReport(), /invalid result/);
+  }
+  const pending = {
+    ...noAdjustment,
+    outcome: "failed",
+    reason: "pending-restoration",
+    pendingRecovery: { outcome: "restore-failed", remaining: [{ name: "Test process", pid: 123 }] },
+  };
+  fs.writeFileSync(reportPath, JSON.stringify(pending));
+  assert.deepEqual(await readReport(), pending);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...pending, pendingRecovery: undefined }));
+  await assert.rejects(readReport(), /invalid result/);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...pending, pendingRecovery: { outcome: "restored", remaining: [] } }));
+  await assert.rejects(readReport(), /invalid result/);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...result, adjustments: [] }));
+  await assert.rejects(readReport(), /invalid result/);
+  fs.writeFileSync(reportPath, JSON.stringify({ ...result, coverage: { scanned: 10, protected: 9, eligible: 2 } }));
+  await assert.rejects(readReport(), /invalid result/);
+  fs.writeFileSync(reportPath, Buffer.alloc(1024 * 1024 + 1, 0x20));
+  await assert.rejects(readReport(), /size limit/);
+  fs.unlinkSync(reportPath);
+  await assert.rejects(readReport(undefined, 1), /exited without a report/);
+});
+
+test("orderly server shutdown requests quick restoration and waits only a bounded time", async (context) => {
+  const { requestQuickRestoration } = require("./server");
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-release-"));
+  context.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const reportPath = path.join(fixture, "result.json");
+  let finish;
+  const completed = new Promise((resolve) => { finish = resolve; });
+  let closed = false;
+  const shutdown = requestQuickRestoration({ reportPath, completed }, 2_000).then(() => { closed = true; });
+  const marker = `${reportPath}.release`;
+  const deadline = performance.now() + 1_000;
+  let signal = "";
+  while (signal !== "release" && performance.now() < deadline) {
+    if (fs.existsSync(marker)) signal = await fs.promises.readFile(marker, "ascii");
+    if (signal !== "release") await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(signal, "release");
+  assert.equal(closed, false);
+  finish();
+  await shutdown;
+
+  await requestQuickRestoration({ reportPath, completed: new Promise(() => {}) }, 20);
+  assert.equal(fs.readFileSync(marker, "ascii"), "release");
+});
+
+test("startup quick recovery reports an unreadable journal and preserves it", async (context) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-startup-recovery-"));
+  context.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, ["-e", `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const app = require('./server');
+    (async () => {
+      const directory = process.argv[1];
+      await app.initializeRuntime({ dataDirectory: directory });
+      assert.equal(await app.recoverQuickOptimizationAtStartup(), null);
+      const file = path.join(directory, 'quick-optimization-00000000-0000-4000-8000-000000000001.json.recovery');
+      fs.writeFileSync(file, 'invalid recovery journal');
+      const result = await app.recoverQuickOptimizationAtStartup();
+      assert.equal(result.outcome, 'restore-failed');
+      assert.deepEqual(result.remaining, []);
+      assert.match(result.operationId, /^[0-9a-f-]{36}$/);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'invalid recovery journal');
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `, fixture], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true, timeout: 15_000 });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
+
+test("quick restoration keeps its result and log through another operation and a shutdown error", (context) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick-status-"));
+  context.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const child = spawnSync(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const { EventEmitter } = require("node:events");
+    const app = require("./server");
+    (async () => {
+      const runtime = await app.startServer({ port: 0, openBrowser: false, installShutdownHandlers: false,
+        runtime: { dataDirectory: process.argv[1] } });
+      await app.initializeRuntime();
+      const read = async (pathname) => {
+        const response = await fetch(new URL(pathname, runtime.url), { headers: { [app.SESSION_HEADER]: app.SESSION_TOKEN } });
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      try {
+        const quick = app.beginOperation("quick-optimize", "Sampling");
+        const targets = [{ name: "Test process", pid: 123, cpu: true, memory: true }];
+        const worker = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, unref() {} });
+        let report;
+        const result = await app.runQuickOptimization(quick, (_script, filename) => {
+          report = filename;
+          fs.writeFileSync(report, JSON.stringify({ outcome: "applied", cpuPercent: 90, availableMB: 1000,
+            cpuPressure: true, memoryPressure: true, adjustments: targets, durationSeconds: 45,
+            coverage: { scanned: 4, protected: 1, eligible: 1 }, memoryDiagnostics: ${JSON.stringify(quickMemoryFixture)},
+            memoryReclaim: ${JSON.stringify(quickReclaimFixture)} }));
+          return worker;
+        });
+        assert.deepEqual({ operationId: result.operationId, restorationPending: result.restorationPending },
+          { operationId: quick.id, restorationPending: true });
+        const statusRoute = "/api/status?operationId=" + quick.id;
+        assert.equal((await read(statusRoute)).phase, "restoring");
+        assert.equal(runtime.busy, false);
+        const other = app.beginOperation("resource", "Reading a different operation");
+        assert.equal((await read("/api/status")).operationId, other.id);
+
+        const monitor = { close: async () => { throw new Error("Other cleanup failed"); } };
+        const close = app.createCloseHandler({ listening: false }, monitor);
+        let shutdownSettled = false;
+        const shutdown = assert.rejects(close(), /Unable to close all optimizer operations/).finally(() => { shutdownSettled = true; });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(shutdownSettled, false);
+
+        const restoration = { outcome: "restore-failed", remaining: [{ name: targets[0].name, pid: targets[0].pid }], memoryRelieved: true };
+        fs.writeFileSync(report + ".log", "Test restoration diagnostic");
+        fs.writeFileSync(report + ".restore", JSON.stringify(restoration));
+        worker.emit("close");
+        await shutdown;
+        const status = await read(statusRoute);
+        assert.equal(status.phase, "error");
+        assert.equal(status.running, false);
+        assert.deepEqual(status.result.restoration, restoration);
+        assert.ok(status.log.includes("[ERR] Test restoration diagnostic"));
+        assert.ok(status.log.some(line => line.includes("Physical memory high (windows-low-and-sustained)")));
+        assert.ok(status.log.some(line => line.includes("page input 0 pages/s, page output unknown")));
+        assert.ok(status.log.some(line => line.includes("Working-set trims 1/2: Test process (PID 123). System file cache: flushed.")));
+        assert.ok(status.log.some(line => line.includes("Available RAM drop at follow-up: 250.0 MiB")));
+        assert.ok(status.log.some(line => line.includes("pressure eased and the thread priority adjustments were restored")));
+        assert.deepEqual(await read("/api/quick-optimize/" + quick.id), restoration);
+        assert.equal((await read("/api/status")).operationId, other.id);
+      } finally {
+        await runtime.close();
+      }
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `, fixture], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true, timeout: 12_000 });
+  assert.equal(child.status, 0, child.stderr || child.error?.message);
+});
+
 test("PowerShell descendant cleanup baseline", { timeout: 25_000 }, async () => {
   const app = require("./server");
   let descendantPid = null;
@@ -427,4 +805,125 @@ test("PowerShell descendant cleanup baseline", { timeout: 25_000 }, async () => 
       }
     }
   }
+});
+
+test("protected storage refuses to adopt an existing inherited directory", async (context) => {
+  const app = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-untrusted-storage-"));
+  context.after(() => fs.rmdirSync(directory));
+  const result = await app.runPowerShell(app.buildSecureDirectoryCommand(directory, true), POWERSHELL_TEST_TIMEOUT_MS);
+  assert.notEqual(result.code, 0);
+  // Depending on the temp parent's ACL, the fixture can fail the root or the ACE check first.
+  assert.match(result.stderr || result.stdout, /Protected storage requires|Untrusted access rule in protected storage|Missing protected storage permissions/);
+});
+
+test("protected storage accepts its sealed descriptor and inherited children", { timeout: 30_000 }, async (context) => {
+  const app = require("./server");
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-protected-storage-"));
+  context.after(() => fs.rmSync(fixture, { force: true, recursive: true }));
+  const owner = await app.runPowerShell("[Console]::Out.WriteLine([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)", POWERSHELL_TEST_TIMEOUT_MS);
+  const sid = owner.stdout.trim();
+  assert.match(sid, /^S-1-[0-9-]+$/);
+  // Use the fixture's owner so the same creation and validation run without elevation.
+  const directory = path.join(fixture, "protected");
+  const check = app.buildSecureDirectoryCommand(directory, true)
+    .replaceAll("S-1-5-32-544", sid).replace("O:BAG:BA", `O:${sid}`).replace(";;;BA)", `;;;${sid})`);
+  const created = await app.runPowerShell(check, POWERSHELL_TEST_TIMEOUT_MS);
+  assert.equal(created.code, 0, created.stderr);
+  const child = path.join(directory, "backup-fixture");
+  fs.mkdirSync(child);
+  fs.writeFileSync(path.join(child, "data.json"), "{}");
+  const verified = await app.runPowerShell(check, POWERSHELL_TEST_TIMEOUT_MS);
+  assert.equal(verified.code, 0, verified.stderr);
+});
+
+test("explicit runtime retry discards a rejected initialization promise", () => {
+  const result = spawnSync(process.execPath, ["-e", `
+    const assert = require('node:assert/strict');
+    const os = require('node:os');
+    const app = require('./server');
+    (async () => {
+      const options = { dataDirectory: os.tmpdir(), runtimeInfo: { operatingSystem: {} } };
+      await assert.rejects(app.initializeRuntime(options), /incomplete operating system data/);
+      assert.equal(app.getRuntimePayload().state, 'error');
+      options.runtimeInfo.operatingSystem = { Caption: 'Test Windows', Version: '10.0.26100', BuildNumber: '26100', ProductType: 1 };
+      const results = await Promise.all([app.retryRuntimeInitialization(), app.retryRuntimeInitialization()]);
+      assert.equal(results[0].state, 'ready');
+      assert.deepEqual(results[0], results[1]);
+    })().catch((error) => { console.error(error); process.exitCode = 1; });
+  `], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
+
+test("quick cancellation cannot replace a worker's apply gate and restoration reports are validated", async (context) => {
+  const { cancelQuickOptimizationBeforeApply, readQuickRestorationStatus } = require("./server");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-quick-gate-"));
+  const reportPath = path.join(directory, "report.json");
+  const gate = `${reportPath}.gate`;
+  const restoration = `${reportPath}.restore`;
+  context.after(() => {
+    fs.rmSync(gate, { force: true });
+    fs.rmSync(restoration, { force: true });
+    fs.rmdirSync(directory);
+  });
+  assert.equal(await cancelQuickOptimizationBeforeApply(reportPath), true);
+  assert.equal(fs.readFileSync(gate, "ascii"), "cancel");
+  fs.unlinkSync(gate);
+  fs.writeFileSync(gate, "apply", { flag: "wx" });
+  assert.equal(await cancelQuickOptimizationBeforeApply(reportPath), false);
+  assert.equal(fs.readFileSync(gate, "ascii"), "apply");
+  await assert.rejects(readQuickRestorationStatus(reportPath), /Missing/);
+  const result = { outcome: "restore-failed", remaining: [{ name: "test process", pid: 82 }] };
+  fs.writeFileSync(restoration, JSON.stringify(result));
+  assert.deepEqual(await readQuickRestorationStatus(reportPath), result);
+  fs.writeFileSync(restoration, JSON.stringify({ ...result, memoryRelieved: false }));
+  await assert.rejects(readQuickRestorationStatus(reportPath), /Invalid/);
+  fs.writeFileSync(restoration, JSON.stringify({ ...result, outcome: "restored" }));
+  await assert.rejects(readQuickRestorationStatus(reportPath), /Invalid/);
+});
+
+test("Mem Reduct reports a stop failure instead of returning success", async () => {
+  const app = require("./server");
+  const stub = [
+    "function Get-Process { [CmdletBinding()]param([int]$Id,[string]$Name) [PSCustomObject]@{SessionId=1;Id=123;HasExited=$false} }",
+    "function Stop-Process { [CmdletBinding()]param($InputObject,[switch]$Force) Write-Error 'fixture stop failure' }",
+  ].join("\n");
+  const result = await app.runPowerShell(`${stub}\n${app.STOP_MEM_REDUCT_COMMAND}`, POWERSHELL_TEST_TIMEOUT_MS);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /fixture stop failure/);
+  assert.doesNotMatch(result.stdout, /Mem Reduct stopped/);
+});
+
+test("portable publication validates before replacing the latest and removes only previous app variants", (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "win11opt-build-publish-"));
+  const scriptDirectory = path.join(directory, "ui", "scripts");
+  const staging = path.join(directory, "build-electron");
+  const dist = path.join(directory, "dist");
+  const script = path.join(scriptDirectory, "publish-portable.mjs");
+  const source = path.join(staging, "Win11Optimizer.exe");
+  const target = path.join(dist, "Win11Optimizer.exe");
+  const older = path.join(dist, "Win11Optimizer-older.exe");
+  const records = path.join(dist, "readme.txt");
+  for (const folder of [scriptDirectory, staging, dist]) fs.mkdirSync(folder, { recursive: true });
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.copyFileSync(path.join(__dirname, "scripts", "publish-portable.mjs"), script);
+  fs.writeFileSync(target, "prior package");
+  fs.writeFileSync(older, "previous variant");
+  fs.writeFileSync(records, "keep");
+  fs.writeFileSync(source, "bad package");
+  const publish = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8", windowsHide: true });
+  assert.notEqual(publish().status, 0);
+  assert.equal(fs.readFileSync(target, "utf8"), "prior package");
+  assert.equal(fs.existsSync(older), true);
+  assert.equal(publish("--prepare").status, 0);
+  assert.equal(fs.existsSync(source), false);
+  const pe = Buffer.alloc(128);
+  pe.writeUInt16LE(0x5a4d, 0);
+  pe.writeUInt32LE(64, 0x3c);
+  pe.writeUInt32LE(0x4550, 64);
+  fs.writeFileSync(source, pe);
+  const published = publish();
+  assert.equal(published.status, 0, published.stderr);
+  assert.deepEqual(fs.readFileSync(target), pe);
+  assert.deepEqual(fs.readdirSync(dist).sort(), ["Win11Optimizer.exe", "readme.txt"].sort());
 });

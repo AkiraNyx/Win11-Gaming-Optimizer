@@ -72,12 +72,7 @@ if errorlevel 1 (
 echo.
 
 echo  [7/8] Creating Electron portable executable...
-if exist "..\build-electron" rmdir /s /q "..\build-electron"
-if errorlevel 1 (
-    set "exitCode=!errorlevel!"
-    goto :fail
-)
-if exist "..\dist" rmdir /s /q "..\dist"
+node scripts\publish-portable.mjs --prepare
 if errorlevel 1 (
     set "exitCode=!errorlevel!"
     goto :fail
@@ -90,29 +85,7 @@ if errorlevel 1 (
 echo.
 
 echo  [8/8] Publishing single-file release...
-if not exist "..\build-electron\Win11Optimizer.exe" (
-    echo  Packaged executable was not created.
-    set "exitCode=1"
-    goto :fail
-)
-mkdir "..\dist"
-if errorlevel 1 (
-    set "exitCode=!errorlevel!"
-    goto :fail
-)
-copy /Y "..\build-electron\Win11Optimizer.exe" "..\dist\Win11Optimizer.exe" >nul
-if errorlevel 1 (
-    set "exitCode=!errorlevel!"
-    goto :fail
-)
-for %%F in ("..\dist\Win11Optimizer.exe") do set "artifactSize=%%~zF"
-for /f "usebackq delims=" %%H in (`node -e "require('node:fs').createReadStream(process.argv[1]).pipe(require('node:crypto').createHash('sha256')).setEncoding('hex').pipe(process.stdout)" "..\dist\Win11Optimizer.exe"`) do set "artifactHash=%%H"
-if not defined artifactHash (
-    echo  Unable to calculate the executable SHA-256 hash.
-    set "exitCode=1"
-    goto :fail
-)
-rmdir /s /q "..\build-electron"
+node scripts\publish-portable.mjs
 if errorlevel 1 (
     set "exitCode=!errorlevel!"
     goto :fail
@@ -121,9 +94,6 @@ if errorlevel 1 (
 echo.
 echo  ====================================
 echo   Build complete!
-echo   Output: dist\Win11Optimizer.exe
-echo   Size: !artifactSize! bytes
-echo   SHA-256: !artifactHash!
 echo  ====================================
 echo.
 endlocal & exit /b 0

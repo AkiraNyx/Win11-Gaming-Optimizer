@@ -221,6 +221,29 @@ try {
     } $backupDirectory
     Assert-Equal $trustedStorage $true "An administrator-owned backup directory with only trusted write access must pass storage validation"
 
+    $ownerRightsResults = & $backupModule {
+        param($Directory)
+        $ownerRights = [PSCustomObject]@{
+            IdentityReference = "S-1-3-4"
+            AccessControlType = "Allow"
+            FileSystemRights = [Security.AccessControl.FileSystemRights]::ReadPermissions
+            PropagationFlags = [Security.AccessControl.PropagationFlags]::None
+        }
+        function Get-Acl {
+            param([string]$LiteralPath)
+            [PSCustomObject]@{ Owner = "S-1-5-21-1-1-1-1001"; Access = @($ownerRights) }
+        }
+        Assert-TrustedBackupStorage -BackupPath $Directory
+        $ownerRights.PropagationFlags = [Security.AccessControl.PropagationFlags]::InheritOnly
+        try { Assert-TrustedBackupStorage -BackupPath $Directory } catch { $_.Exception.Message }
+        $ownerRights.PropagationFlags = [Security.AccessControl.PropagationFlags]::None
+        $ownerRights.FileSystemRights = [Security.AccessControl.FileSystemRights]::ChangePermissions
+        try { Assert-TrustedBackupStorage -BackupPath $Directory } catch { $_.Exception.Message }
+    } $backupDirectory
+    Assert-Equal $ownerRightsResults[0] $true "Effective, read-only OWNER RIGHTS can protect a current-user-owned backup"
+    Assert-Match $ownerRightsResults[1] "trusted system principal" "An inherit-only OWNER RIGHTS rule does not protect its own directory"
+    Assert-Match $ownerRightsResults[2] "trusted system principal|untrusted principal" "A writable OWNER RIGHTS rule cannot establish trusted ownership"
+
     $untrustedStorageError = & $backupModule {
         param($Directory)
         function Get-Acl {

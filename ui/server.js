@@ -7,6 +7,7 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { StringDecoder } = require("string_decoder");
 const { validateConfig, validateHardware } = require("./config-validator");
+const { createPerformanceMonitor } = require("./performance-monitor");
 const { version: PACKAGE_VERSION } = require("./package.json");
 
 const portText = process.env.PORT || "3000";
@@ -27,9 +28,9 @@ const SYSTEM_ROOT = resolveTrustedSystemRoot();
 const SYSTEM32_DIR = path.join(SYSTEM_ROOT, "System32");
 const WINDOWS_POWERSHELL_DIR = path.join(SYSTEM32_DIR, "WindowsPowerShell", "v1.0");
 const POWERSHELL_EXE = path.join(WINDOWS_POWERSHELL_DIR, "powershell.exe");
-const ICACLS_EXE = path.join(SYSTEM32_DIR, "icacls.exe");
 const TASKKILL_EXE = path.join(SYSTEM32_DIR, "taskkill.exe");
 const SHUTDOWN_EXE = path.join(SYSTEM32_DIR, "shutdown.exe");
+const WSL_EXE = path.join(SYSTEM32_DIR, "wsl.exe");
 const RUNDLL32_EXE = path.join(SYSTEM32_DIR, "rundll32.exe");
 const CMD_EXE = path.join(SYSTEM32_DIR, "cmd.exe");
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -41,6 +42,9 @@ const MAX_LOG_LINES = 500;
 const MAX_PROCESS_OUTPUT_BYTES = 5 * 1024 * 1024;
 const DEFAULT_POWERSHELL_TIMEOUT_MS = 10 * 60 * 1000;
 const OPTIMIZE_TIMEOUT_MS = 30 * 60 * 1000;
+const QUICK_OPTIMIZE_REPORT_TIMEOUT_MS = 20_000;
+const QUICK_RESTORE_ON_CLOSE_TIMEOUT_MS = 5_000;
+const MAX_QUICK_OPTIMIZE_REPORT_BYTES = 1024 * 1024;
 const PROCESS_TREE_KILL_TIMEOUT_MS = 5_000;
 const SNAPSHOT_PRESETS = new Set(["current", "conservative", "balanced", "extreme", "custom"]);
 const CHANGES_FILE_PATTERN = /^changes_\d{8}_\d{6}(?:_[0-9a-f]{8})?\.json$/i;
@@ -48,6 +52,7 @@ const CHANGES_FILE_PATTERN = /^changes_\d{8}_\d{6}(?:_[0-9a-f]{8})?\.json$/i;
 let CONFIG_DIR = path.join(PROJECT_ROOT, "config", "output");
 let SCRIPTS_DIR = path.join(PROJECT_ROOT, "scripts");
 let runtimeInitialization = null;
+let runtimeOptions;
 let runtimeState = {
   state: "initializing",
   administrator: false,
@@ -58,6 +63,8 @@ let runtimeState = {
 };
 
 let activeOperation = null;
+let quickOptimizationWorker = null;
+let latestQuickExecution = null;
 let execState = { operationId: null, operation: null, running: false, phase: "", progress: 0, message: "", log: [], result: null };
 let cleanupFailure = null;
 const inFlightTasks = new Map();
@@ -143,54 +150,64 @@ async function assertCanonicalFileSystemEntry(entryPath) {
   return stats;
 }
 
-async function assertNoReparsePoints(directory) {
-  const pending = [path.resolve(directory)];
-  while (pending.length) {
-    const current = pending.pop();
-    const stats = await assertCanonicalFileSystemEntry(current);
-    if (stats.isDirectory()) {
-      for (const name of await fs.promises.readdir(current)) pending.push(path.join(current, name));
-    } else if (!stats.isFile()) {
-      throw new Error(`Special filesystem entries are not allowed: ${current}`);
-    }
-  }
+function buildSecureDirectoryCommand(directory, sealedRoot) {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+    `$root = ${quotePowerShell(directory)}`,
+    `$sealedRoot = ${sealedRoot ? "$true" : "$false"}`,
+    "$trusted = @('S-1-5-18', 'S-1-5-32-544')",
+    "$ownerRights = 'S-1-3-4'",
+    "$security = [Security.AccessControl.DirectorySecurity]::new()",
+    // Set the restrictive descriptor at creation and never repair an existing directory into trust.
+    "$security.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;S-1-3-4)')",
+    "if (-not [IO.Directory]::Exists($root)) { [void][IO.Directory]::CreateDirectory($root, $security) }",
+    "$pending = [Collections.Generic.Stack[IO.FileSystemInfo]]::new()",
+    "$pending.Push([IO.DirectoryInfo]::new($root))",
+    "while ($pending.Count -gt 0) {",
+    "  $item = $pending.Pop()",
+    "  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ('Reparse point in protected storage: ' + $item.FullName) }",
+    "  $acl = $item.GetAccessControl([Security.AccessControl.AccessControlSections]'Owner,Access')",
+    "  $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value",
+    "  if ($sealedRoot -and $item.FullName -eq $root -and ($trusted -notcontains $owner -or -not $acl.AreAccessRulesProtected)) {",
+    "    throw 'Protected storage requires an administrator-owned, inheritance-protected root.'",
+    "  }",
+    "  $effective = @{}",
+    "  $inheritable = @{}",
+    "  foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {",
+    "    $sid = $rule.IdentityReference.Value",
+    "    $mask = [int]$rule.FileSystemRights",
+    "    if ($rule.AccessControlType -ne 'Allow' -or ($trusted -notcontains $sid -and ($sid -ne $ownerRights -or $mask -ne 131072))) {",
+    "      throw ('Untrusted access rule in protected storage: ' + $item.FullName)",
+    "    }",
+    "    if (-not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {",
+    "      $effective[$sid] = [int]$effective[$sid] -bor $mask",
+    "      if ([int]$rule.InheritanceFlags -eq 3 -and [int]$rule.PropagationFlags -eq 0) {",
+    "        $inheritable[$sid] = [int]$inheritable[$sid] -bor $mask",
+    "      }",
+    "    }",
+    "  }",
+    // The Owner Rights ACE removes the owner's implicit right to change the DACL.
+    "  if ($effective[$ownerRights] -ne 131072 -or $effective[$trusted[0]] -ne 2032127 -or $effective[$trusted[1]] -ne 2032127) {",
+    "    throw ('Missing protected storage permissions: ' + $item.FullName)",
+    "  }",
+    "  if ($item -is [IO.DirectoryInfo]) {",
+    "    if ($inheritable[$ownerRights] -ne 131072 -or $inheritable[$trusted[0]] -ne 2032127 -or $inheritable[$trusted[1]] -ne 2032127) {",
+    "      throw ('Missing permissions for new children: ' + $item.FullName)",
+    "    }",
+    "    foreach ($child in $item.EnumerateFileSystemInfos()) { $pending.Push($child) }",
+    "  }",
+    "}",
+  ].join("\n");
 }
 
-async function ensureSecureRuntimeDirectory(directory, administrator) {
+async function ensureSecureRuntimeDirectory(directory, administrator, sealedRoot = false) {
   if (!administrator) throw new Error("Secure runtime initialization requires administrator privileges");
-  await fs.promises.mkdir(directory, { recursive: true });
-
+  await assertCanonicalFileSystemEntry(path.dirname(directory));
+  const result = await runPowerShell(buildSecureDirectoryCommand(directory, sealedRoot), 30_000);
+  if (result.code !== 0) throw new Error(`Unable to verify protected runtime storage: ${String(result.stderr || result.stdout).trim()}`);
   const stats = await assertCanonicalFileSystemEntry(directory);
   if (!stats.isDirectory()) throw new Error("Secure runtime path must be a directory");
-  await assertNoReparsePoints(directory);
-
-  const applyAcl = async (args) => {
-    const result = await runNative(ICACLS_EXE, args, 30_000);
-    if (result.code !== 0) {
-      throw new Error(`Unable to secure runtime directory: ${String(result.stderr || result.stdout || "icacls failed").trim()}`);
-    }
-  };
-
-  for (const args of [
-    [directory, "/setowner", "*S-1-5-32-544", "/Q", "/L"],
-    [directory, "/reset", "/Q", "/L"],
-    [directory, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/Q", "/L"],
-  ]) {
-    await applyAcl(args);
-  }
-
-  await assertNoReparsePoints(directory);
-  if ((await fs.promises.readdir(directory)).length > 0) {
-    const contents = path.join(directory, "*");
-    for (const args of [
-      [contents, "/setowner", "*S-1-5-32-544", "/T", "/Q", "/L"],
-      [contents, "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "/T", "/Q", "/L"],
-      [contents, "/reset", "/T", "/Q", "/L"],
-    ]) {
-      await applyAcl(args);
-    }
-  }
-  await assertNoReparsePoints(directory);
 }
 
 async function inspectScriptBundle(directory, includeContents = false, trustedEmbeddedAssets = false) {
@@ -298,6 +315,9 @@ function assertMutationRuntime() {
   if (cleanupFailure) throw new HttpError(503, `A previous operation could not be stopped safely: ${cleanupFailure.message}`);
   if (runtimeState.state !== "ready") throw new HttpError(503, "Runtime initialization is not ready");
   assertMutationCapabilities(runtimeState.administrator, runtimeState.secureRuntime, runtimeState.supportedWindows11);
+  if (quickOptimizationWorker && !quickOptimizationWorker.reported) {
+    throw new HttpError(409, "Quick optimization is still checking system resources");
+  }
 }
 
 function assertMutationCapabilities(administrator, secureRuntime, supportedWindows11) {
@@ -306,11 +326,15 @@ function assertMutationCapabilities(administrator, secureRuntime, supportedWindo
   if (!secureRuntime) throw new HttpError(503, "Secure runtime storage is required for system changes");
 }
 
-function appendLog(...lines) {
-  execState.log.push(...lines);
-  if (execState.log.length > MAX_LOG_LINES) {
-    execState.log.splice(0, execState.log.length - MAX_LOG_LINES);
+function appendExecutionLog(status, ...lines) {
+  status.log.push(...lines);
+  if (status.log.length > MAX_LOG_LINES) {
+    status.log.splice(0, status.log.length - MAX_LOG_LINES);
   }
+}
+
+function appendLog(...lines) {
+  appendExecutionLog(execState, ...lines);
 }
 
 function isPathInside(basePath, candidatePath) {
@@ -712,12 +736,14 @@ function getRuntimePayload() {
     mutationsEnabled: mutationsEnabled(),
     packageVersion: PACKAGE_VERSION,
     windows: runtimeState.windows,
+    ...(runtimeState.quickRestoration ? { quickRestoration: runtimeState.quickRestoration } : {}),
     ...(runtimeState.error ? { error: runtimeState.error } : {}),
   };
 }
 
 function initializeRuntime(options = {}) {
   if (runtimeInitialization) return runtimeInitialization;
+  runtimeOptions = options;
 
   runtimeInitialization = (async () => {
     if (ELECTRON_PACKAGED_REQUESTED && !ELECTRON_RESOURCES_DIR) {
@@ -734,6 +760,7 @@ function initializeRuntime(options = {}) {
     const windows = detected.operatingSystem ? normalizeWindowsInfo(detected.operatingSystem) : null;
     const supportedWindows11 = detected.operatingSystem ? isWindows11Workstation(detected.operatingSystem) : false;
     let secureRuntime = false;
+    let quickRestoration = null;
     runtimeState = {
       ...runtimeState,
       administrator: detected.administrator === true,
@@ -745,14 +772,15 @@ function initializeRuntime(options = {}) {
       if (!path.isAbsolute(detected.commonApplicationData || "")) {
         throw new Error("Unable to resolve the common application data directory");
       }
-      CONFIG_DIR = path.resolve(detected.commonApplicationData, "Win11Optimizer");
-      await ensureSecureRuntimeDirectory(CONFIG_DIR, detected.administrator === true);
+      CONFIG_DIR = path.resolve(detected.commonApplicationData, "Win11Optimizer-Protected");
+      await ensureSecureRuntimeDirectory(CONFIG_DIR, detected.administrator === true, true);
       SCRIPTS_DIR = await extractPackagedScripts(
         path.join(ELECTRON_RESOURCES_DIR, "scripts"),
         path.join(CONFIG_DIR, "runtime"),
         detected.administrator === true,
       );
       secureRuntime = true;
+      if (supportedWindows11) quickRestoration = await recoverQuickOptimizationAtStartup();
     } else {
       await fs.promises.mkdir(CONFIG_DIR, { recursive: true });
     }
@@ -763,6 +791,7 @@ function initializeRuntime(options = {}) {
       secureRuntime,
       supportedWindows11,
       windows,
+      quickRestoration,
       error: null,
     };
     return getRuntimePayload();
@@ -777,6 +806,19 @@ function initializeRuntime(options = {}) {
   });
 
   return runtimeInitialization;
+}
+
+async function retryRuntimeInitialization() {
+  if (runtimeState.state === "error") {
+    runtimeInitialization = null;
+    runtimeState = { ...runtimeState, state: "initializing", secureRuntime: false, error: null };
+  }
+  try {
+    await initializeRuntime(runtimeOptions);
+  } catch {
+    // Return the current failure through the same runtime payload as the GET endpoint.
+  }
+  return getRuntimePayload();
 }
 
 async function awaitRuntimeReady() {
@@ -803,6 +845,387 @@ function runPS(script, args = [], timeoutMs) {
   return runPowerShell(buildScriptCommand(script, args), timeoutMs);
 }
 
+async function recoverQuickOptimizationAtStartup() {
+  try {
+    const entries = await fs.promises.readdir(CONFIG_DIR, { withFileTypes: true });
+    if (!entries.some((entry) => entry.isFile() && /^quick-optimization-[0-9a-f-]{36}\.json\.recovery$/i.test(entry.name))) return null;
+    const result = await runPS(path.join(SCRIPTS_DIR, "quick-optimize.ps1"), ["-RecoverOnly"], 20_000);
+    if (result.stderr.trim()) console.error("[quick-optimize recovery]", result.stderr.trim());
+    if (result.code !== 0 || result.stdout.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) {
+      throw new Error("The recovery worker did not return a valid status");
+    }
+    const status = parseQuickRecoveryStatus(result.stdout, ["restored", "restore-failed", "nothing-to-restore", "deferred"]);
+    if (status.outcome === "nothing-to-restore") return null;
+    // Retain the startup report in the same log surface as interactive quick optimization.
+    const operation = beginOperation("quick-optimize", "Checking pending quick optimization restoration...");
+    if (operation) {
+      if (result.stderr.trim()) appendLog(`[ERR] ${result.stderr.trim().slice(0, 4096)}`);
+      const failed = status.outcome === "restore-failed";
+      const message = `Startup restoration: ${status.outcome}`;
+      appendLog(message);
+      finishOperation(operation, failed ? 1 : 0, message, { restoration: status });
+      return { ...status, operationId: operation.id };
+    }
+    return status;
+  } catch (error) {
+    console.error("[quick-optimize recovery]", error);
+    const operation = beginOperation("quick-optimize", "Checking pending quick optimization restoration...");
+    if (operation) {
+      appendLog(`[ERR] ${error.message}`);
+      finishOperation(operation, 1, "Startup restoration could not be verified");
+      return { outcome: "restore-failed", remaining: [], operationId: operation.id };
+    }
+    return { outcome: "restore-failed", remaining: [] };
+  }
+}
+
+const QUICK_OPTIMIZE_MESSAGES = new Map([
+  ["applied", "Temporary background process adjustments applied"],
+  ["reclaimed", "Active memory reclamation completed"],
+  ["no-pressure", "CPU and memory scheduling conditions were not met"],
+  ["no-eligible-process", "No eligible background process found"],
+  ["no-applicable-adjustment", "No scheduling change could be applied to the eligible background processes"],
+  ["sample-unavailable", "System load or application activity could not be fully sampled"],
+  ["failed", "Quick optimization failed"],
+]);
+
+const MEMORY_PRESSURE_LEVELS = ["normal", "warning", "high", "unknown"];
+const PHYSICAL_PRESSURE_REASONS = {
+  normal: ["available"],
+  warning: ["sustained-low", "brief-low", "windows-low", "near-threshold-page-activity"],
+  high: ["windows-low-and-sustained", "sustained-low-supply"],
+  unknown: ["sample-incomplete"],
+};
+
+function isNullableQuickMetric(value) {
+  return value === null || (Number.isFinite(value) && value >= 0);
+}
+
+function isQuickMemoryDiagnostics(memory, memoryPressure, coverage) {
+  return memory && MEMORY_PRESSURE_LEVELS.includes(memory.physicalLevel)
+    && PHYSICAL_PRESSURE_REASONS[memory.physicalLevel].includes(memory.physicalReason)
+    && (memory.physicalLevel === "high") === memoryPressure
+    && MEMORY_PRESSURE_LEVELS.includes(memory.commitLevel)
+    && [
+      memory.totalBytes, memory.availableBytes, memory.previousAvailableBytes, memory.availableRatio,
+      memory.thresholdBytes, memory.sustainedThresholdBytes, memory.recoveryThresholdBytes,
+      memory.pagesInputPerSecond, memory.pagesOutputPerSecond, memory.commitChargeBytes, memory.commitLimitBytes, memory.commitUsageRatio,
+      memory.fileCacheResidentBytes, memory.standbyBytes, memory.nonpagedBytes,
+    ].every(isNullableQuickMetric)
+    && !(memory.availableRatio > 1)
+    && (memory.lowMemory === null || typeof memory.lowMemory === "boolean")
+    && (memory.commitHeadroomBytes === null || Number.isFinite(memory.commitHeadroomBytes))
+    && (memory.eligibleProcessCount === null || (memoryPressure && coverage
+      && Number.isSafeInteger(memory.eligibleProcessCount) && memory.eligibleProcessCount >= 0
+      && memory.eligibleProcessCount <= coverage.eligible));
+}
+
+function isQuickMemoryReclaim(reclaim) {
+  const validSample = (sample) => sample && [sample.availableBytes, sample.commitChargeBytes, sample.fileCacheResidentBytes]
+    .every(isNullableQuickMetric);
+  return reclaim && Number.isInteger(reclaim.trimAttempts) && reclaim.trimAttempts >= 0 && reclaim.trimAttempts <= 3
+    && ["not-needed", "not-confirmed", "flushed", "failed"].includes(reclaim.fileCache)
+    && Array.isArray(reclaim.trimmed) && reclaim.trimmed.length <= reclaim.trimAttempts
+    && reclaim.trimmed.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
+      && Number.isSafeInteger(entry.pid) && entry.pid > 0)
+    && new Set(reclaim.trimmed.map(({ pid }) => pid)).size === reclaim.trimmed.length
+    && validSample(reclaim.before)
+    && (reclaim.after === null || validSample(reclaim.after))
+    && (reclaim.followUp === null || (reclaim.after !== null && validSample(reclaim.followUp)));
+}
+
+function formatQuickMemoryMiB(bytes) {
+  return bytes == null ? "unknown" : `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+}
+
+function describeQuickMemoryDiagnostics(memory) {
+  const size = formatQuickMemoryMiB;
+  const ratio = (value) => value === null ? "unknown" : `${(value * 100).toFixed(1)}%`;
+  return [
+    `Physical memory ${memory.physicalLevel} (${memory.physicalReason}). Available ${size(memory.previousAvailableBytes)} → ${size(memory.availableBytes)} of ${size(memory.totalBytes)} (${ratio(memory.availableRatio)}), Windows notification threshold ${size(memory.thresholdBytes)}, sustained threshold ${size(memory.sustainedThresholdBytes)}, recovery ${size(memory.recoveryThresholdBytes)}.`,
+    `Windows low memory ${memory.lowMemory ?? "unknown"}, page input ${memory.pagesInputPerSecond ?? "unknown"} pages/s, page output ${memory.pagesOutputPerSecond ?? "unknown"} pages/s, eligible processes ${memory.eligibleProcessCount ?? "unknown"}.`,
+    `Commit ${memory.commitLevel}. Charge ${size(memory.commitChargeBytes)} / ${size(memory.commitLimitBytes)} (${ratio(memory.commitUsageRatio)}), headroom ${size(memory.commitHeadroomBytes)}.`,
+    `Resident file cache ${size(memory.fileCacheResidentBytes)}, standby ${size(memory.standbyBytes)}, nonpaged pool ${size(memory.nonpagedBytes)}.`,
+  ];
+}
+
+function describeQuickMemoryReclaim(reclaim) {
+  const samples = [reclaim.before, reclaim.after, reclaim.followUp];
+  const series = (key) => samples.map((sample) => formatQuickMemoryMiB(sample?.[key])).join(" → ");
+  const targets = reclaim.trimmed.map(({ name, pid }) => `${name} (PID ${pid})`).join(", ");
+  const after = reclaim.after?.availableBytes;
+  const followUp = reclaim.followUp?.availableBytes;
+  const rebound = after == null || followUp == null ? null : Math.max(after - followUp, 0);
+  return [
+    `Working-set trims ${reclaim.trimmed.length}/${reclaim.trimAttempts}${targets ? `: ${targets}` : ""}. System file cache: ${reclaim.fileCache}.`,
+    `System samples (before → after → follow-up): available RAM ${series("availableBytes")}; commit charge ${series("commitChargeBytes")}; resident file cache ${series("fileCacheResidentBytes")}. Available RAM drop at follow-up: ${formatQuickMemoryMiB(rebound)}.`,
+  ];
+}
+
+const STOP_MEM_REDUCT_COMMAND = [
+  "$ErrorActionPreference = 'Stop'",
+  "try {",
+  "  $session = (Get-Process -Id $PID).SessionId",
+  "  $processes = @(Get-Process -Name 'MemReduct' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)",
+  "  foreach ($process in $processes) {",
+  "    if (!$process.HasExited) {",
+  "      try { Stop-Process -InputObject $process -Force -ErrorAction Stop } catch { if (!$process.HasExited) { throw } }",
+  "    }",
+  "    if (!$process.WaitForExit(5000)) { throw 'Timed out waiting for Mem Reduct to stop.' }",
+  "  }",
+  "  if (@(Get-Process -Name 'MemReduct' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session).Count) { throw 'Mem Reduct is still running.' }",
+  "  [Console]::Out.WriteLine('Mem Reduct stopped'); exit 0",
+  "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
+].join("\n");
+
+async function readQuickWorkerFile(filename, limit) {
+  const file = await fs.promises.open(filename, "r").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!file) return null;
+  try {
+    const buffer = Buffer.alloc(limit);
+    let size = 0;
+    while (size < limit) {
+      const { bytesRead } = await file.read(buffer, size, limit - size, size);
+      if (bytesRead === 0) break;
+      size += bytesRead;
+    }
+    return buffer.subarray(0, size);
+  } finally {
+    await file.close();
+  }
+}
+
+function parseQuickOptimizationResult(contents) {
+  if (contents.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) throw new Error("Quick optimization worker report exceeded its size limit");
+  try {
+    const result = JSON.parse(contents.toString("utf8"));
+    const coverage = result?.coverage;
+    const validCoverage = coverage === undefined || (coverage
+      && [coverage.scanned, coverage.protected, coverage.eligible].every((value) => Number.isSafeInteger(value) && value >= 0)
+      && coverage.protected + coverage.eligible <= coverage.scanned);
+    const validPendingRecovery = result?.reason === "pending-restoration"
+      ? result.outcome === "failed" && isQuickRecoveryStatus(result.pendingRecovery, ["restore-failed"])
+      : result?.reason === undefined && result?.pendingRecovery === undefined;
+    const reclaim = result?.memoryReclaim;
+    const reclaimSucceeded = reclaim?.trimmed?.length > 0 || reclaim?.fileCache === "flushed";
+    if (QUICK_OPTIMIZE_MESSAGES.has(result?.outcome)
+      && validPendingRecovery
+      && result.operationId === undefined && result.restorationPending === undefined
+      && isNullableQuickMetric(result.cpuPercent) && !(result.cpuPercent > 100)
+      && isNullableQuickMetric(result.availableMB)
+      && validCoverage
+      && typeof result.memoryPressure === "boolean" && typeof result.cpuPressure === "boolean"
+      && (result.memoryDiagnostics === undefined || isQuickMemoryDiagnostics(result.memoryDiagnostics, result.memoryPressure, coverage))
+      && (reclaim === undefined || (result.memoryPressure && isQuickMemoryReclaim(reclaim)))
+      && (result.outcome === "reclaimed" ? reclaimSucceeded : (!reclaimSucceeded || ["applied", "failed"].includes(result.outcome)))
+      && Array.isArray(result.adjustments) && (coverage === undefined || result.adjustments.length <= coverage.eligible)
+      && Number.isInteger(result.durationSeconds) && result.durationSeconds >= 0 && result.durationSeconds <= 45
+      && result.adjustments.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
+        && Number.isSafeInteger(entry.pid) && entry.pid > 0
+        && typeof entry.cpu === "boolean" && typeof entry.memory === "boolean" && (entry.cpu || entry.memory))
+      && (result.outcome === "applied" ? result.adjustments.length > 0 && result.durationSeconds > 0
+        : result.adjustments.length === 0 && result.durationSeconds === 0)) {
+      return result;
+    }
+  } catch {
+    // Invalid UTF-8 JSON and invalid result objects use the same error.
+  }
+  throw new Error("Quick optimization worker returned an invalid result");
+}
+
+async function readQuickOptimizationResult(child, reportPath, timeoutMs = QUICK_OPTIMIZE_REPORT_TIMEOUT_MS) {
+  const deadline = performance.now() + timeoutMs;
+  let spawnError = null;
+  child.once("error", (error) => { spawnError = error; });
+  for (;;) {
+    if (spawnError) throw spawnError;
+    const exited = child.exitCode !== null || child.signalCode !== null;
+    const contents = await readQuickWorkerFile(reportPath, MAX_QUICK_OPTIMIZE_REPORT_BYTES + 1);
+    if (contents) return parseQuickOptimizationResult(contents);
+    if (exited) throw new Error(`Quick optimization worker exited without a report (exit code ${child.exitCode ?? "unknown"})`);
+    if (performance.now() >= deadline) throw new Error("Quick optimization worker report timed out");
+    await new Promise((resolve) => setTimeout(resolve, 75));
+  }
+}
+
+async function cancelQuickOptimizationBeforeApply(reportPath) {
+  try {
+    await fs.promises.writeFile(`${reportPath}.gate`, "cancel", { encoding: "ascii", flag: "wx" });
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+function isQuickRecoveryStatus(result, acceptedOutcomes) {
+  return acceptedOutcomes.includes(result?.outcome) && Array.isArray(result.remaining)
+    && (result.outcome === "restore-failed" || result.remaining.length === 0)
+    && result.remaining.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
+      && Number.isSafeInteger(entry.pid) && entry.pid > 0);
+}
+
+function parseQuickRecoveryStatus(contents, acceptedOutcomes) {
+  const result = JSON.parse(contents);
+  if (!isQuickRecoveryStatus(result, acceptedOutcomes)) throw new Error("Invalid quick restoration report");
+  return result;
+}
+
+async function readQuickRestorationStatus(reportPath) {
+  const contents = await readQuickWorkerFile(`${reportPath}.restore`, MAX_QUICK_OPTIMIZE_REPORT_BYTES + 1);
+  if (!contents || contents.length > MAX_QUICK_OPTIMIZE_REPORT_BYTES) throw new Error("Missing or oversized quick restoration report");
+  const result = parseQuickRecoveryStatus(contents.toString("utf8"), ["restored", "restore-failed"]);
+  if (result.memoryRelieved !== undefined && result.memoryRelieved !== true) throw new Error("Invalid quick restoration report");
+  return result;
+}
+
+function spawnQuickOptimizationWorker(script, reportPath) {
+  const command = [
+    "$ErrorActionPreference = 'Stop';",
+    "$ProgressPreference = 'SilentlyContinue';",
+    "try {",
+    `& ${quotePowerShell(script)} -OwnerProcessId ${process.pid} -ReportPath ${quotePowerShell(reportPath)};`,
+    `} catch { [IO.File]::AppendAllText(${quotePowerShell(`${reportPath}.log`)}, $_.Exception.Message + [Environment]::NewLine); exit 1 };`,
+  ].join(" ");
+  return spawn(POWERSHELL_EXE, [
+    "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShell(command),
+  ], {
+    env: buildChildEnvironment(CONFIG_DIR),
+    windowsHide: true,
+    stdio: "ignore",
+  });
+}
+
+async function runQuickOptimization(operation, spawnWorker = spawnQuickOptimizationWorker) {
+  const script = path.join(SCRIPTS_DIR, "quick-optimize.ps1");
+  const reportPath = path.join(CONFIG_DIR, `quick-optimization-${operation.id}.json`);
+  const diagnosticPath = `${reportPath}.log`;
+  const child = spawnWorker(script, reportPath);
+  const status = execState;
+  const worker = { reportPath, reported: false };
+  quickOptimizationWorker = worker;
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  let keepCancellationGate = false;
+  let diagnosticOffset = 0;
+  const recordDiagnostics = async () => {
+    try {
+      const contents = await readQuickWorkerFile(diagnosticPath, 4_096);
+      if (!contents || contents.length <= diagnosticOffset) return;
+      const messages = contents.subarray(diagnosticOffset).toString("utf8").trim();
+      diagnosticOffset = contents.length;
+      if (!messages) return;
+      console.error("[quick-optimize worker]", messages);
+      appendExecutionLog(status, `[ERR] ${messages}`);
+    } catch (error) {
+      console.error("[quick-optimize diagnostics]", error);
+    }
+  };
+  const trackRestoration = (result) => ({ ...result, restorationPending: true });
+  const report = (async () => {
+    try {
+      const result = await readQuickOptimizationResult(child, reportPath);
+      if (result.outcome === "applied") {
+        worker.reported = true;
+        return trackRestoration(result);
+      }
+      if (result.outcome === "failed" && await pathExists(`${reportPath}.active`)) return trackRestoration(result);
+      worker.reported = true;
+      return result;
+    } catch (error) {
+      appendExecutionLog(status, `[ERR] ${error.message}`);
+      let cancelled = false;
+      try {
+        cancelled = await cancelQuickOptimizationBeforeApply(reportPath);
+      } catch (gateError) {
+        appendExecutionLog(status, `[ERR] Unable to confirm quick optimization cancellation: ${gateError.message}`);
+      }
+      if (cancelled) {
+        // The launcher may exit before a delayed PowerShell worker. Keep the cancellation decision.
+        keepCancellationGate = true;
+        worker.reported = true;
+        await terminateProcessTree(child).catch((cleanupError) => appendExecutionLog(status, `[ERR] ${cleanupError.message}`));
+        throw error;
+      }
+      return trackRestoration({ outcome: "failed", cpuPercent: null, availableMB: null, cpuPressure: false,
+        memoryPressure: false, adjustments: [], durationSeconds: 0 });
+    }
+  })().finally(recordDiagnostics).then((workerResult) => {
+    const result = { ...workerResult, operationId: operation.id };
+    const message = QUICK_OPTIMIZE_MESSAGES.get(result.outcome);
+    appendExecutionLog(status, message);
+    if (result.memoryDiagnostics) appendExecutionLog(status, ...describeQuickMemoryDiagnostics(result.memoryDiagnostics));
+    if (result.memoryReclaim) appendExecutionLog(status, ...describeQuickMemoryReclaim(result.memoryReclaim));
+    const code = result.outcome === "failed" ? 1 : 0;
+    if (result.restorationPending && activeOperation?.id === operation.id) {
+      activeOperation = null;
+      status.phase = "restoring";
+      status.message = "Waiting for quick optimization restoration";
+      status.result = { ...result, exitCode: code, restoration: { outcome: "restoring", remaining: [] } };
+    } else {
+      finishOperation(operation, code, message, result);
+    }
+    return result;
+  });
+  worker.completed = Promise.allSettled([report, closed]).then(async () => {
+    try {
+      await recordDiagnostics();
+      if (status.result?.restorationPending) {
+        let restoration;
+        try {
+          restoration = await readQuickRestorationStatus(reportPath);
+        } catch (error) {
+          appendExecutionLog(status, `[ERR] ${error.message}`);
+          restoration = { outcome: "restore-failed", remaining: status.result.adjustments.map(({ name, pid }) => ({ name, pid })) };
+        }
+        const failed = restoration.outcome === "restore-failed";
+        const message = failed ? "Some quick optimization adjustments could not be restored" : "Quick optimization adjustments restored";
+        appendExecutionLog(status, `${failed ? "[ERR]" : "[OK]"} ${message}`);
+        if (restoration.memoryRelieved) appendExecutionLog(status, "[OK] Physical memory pressure eased and the thread priority adjustments were restored");
+        finishExecutionStatus(status, failed ? 1 : status.result.exitCode, message, {
+          ...status.result,
+          restorationPending: false,
+          restoration,
+        });
+      }
+      await Promise.allSettled(["", ".tmp", ".log", ".gate", ".active", ".active.tmp", ".restore", ".restore.tmp", ".release"]
+        .filter((suffix) => suffix !== ".gate" || !keepCancellationGate)
+        .map((suffix) => fs.promises.unlink(reportPath + suffix)));
+    } finally {
+      if (quickOptimizationWorker === worker) quickOptimizationWorker = null;
+    }
+  });
+  child.unref();
+  return report;
+}
+
+async function requestQuickRestoration(worker, timeoutMs = QUICK_RESTORE_ON_CLOSE_TIMEOUT_MS) {
+  if (!worker) return;
+  let timer;
+  try {
+    const request = fs.promises.writeFile(`${worker.reportPath}.release`, "release", { encoding: "ascii", flag: "wx" })
+      .catch((error) => { if (error.code !== "EEXIST") console.error("[quick-optimize release]", error); });
+    await Promise.race([
+      Promise.all([request, worker.completed]),
+      new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function spawnPerformanceWorker() {
+  return spawn(POWERSHELL_EXE, [
+    "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-File", path.join(SCRIPTS_DIR, "performance-monitor.ps1"),
+  ], {
+    env: buildChildEnvironment(CONFIG_DIR),
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 function normalizeOperationId(value) {
   if (value === undefined) return crypto.randomUUID();
   if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) {
@@ -816,17 +1239,22 @@ function beginOperation(name, initialMessage, requestedId) {
   const operation = { id: normalizeOperationId(requestedId), name };
   activeOperation = operation;
   execState = { operationId: operation.id, operation: name, running: true, phase: name, progress: 5, message: initialMessage, log: [], result: null };
+  if (name === "quick-optimize") latestQuickExecution = execState;
   return operation;
+}
+
+function finishExecutionStatus(status, code, message, result) {
+  status.running = false;
+  status.phase = code === 0 ? "done" : "error";
+  status.progress = code === 0 ? 100 : status.progress;
+  status.message = message;
+  status.result = { ...result, exitCode: code };
 }
 
 function finishOperation(operation, code, message, result = null) {
   if (!activeOperation || activeOperation.id !== operation.id) return false;
   activeOperation = null;
-  execState.running = false;
-  execState.phase = code === 0 ? "done" : "error";
-  execState.progress = code === 0 ? 100 : execState.progress;
-  execState.message = message;
-  execState.result = result ? { ...result, exitCode: code } : { exitCode: code };
+  finishExecutionStatus(execState, code, message, result);
   return true;
 }
 
@@ -911,54 +1339,77 @@ function resolveChangesFile(fileName) {
   return resolved;
 }
 
-function getManifestRecords(manifest, collection) {
-  if (collection === "Registry") {
-    if (Array.isArray(manifest.RegistryChanges)) return manifest.RegistryChanges;
-    return Array.isArray(manifest.Changes) ? manifest.Changes : [];
+const RESTORE_SESSION_STATES = new Set(["initializing", "ready", "applying", "completed", "partiallyfailed", "backupfailed", "restorefailed", "restored"]);
+const RESTORE_RECORD_STATES = new Set(["pending", "applied", "failed", "restored"]);
+
+function hasUnrestoredManifestRecords(manifest) {
+  const schemaVersion = Number(manifest?.SchemaVersion);
+  const sessionState = String(manifest?.Status).toLowerCase();
+  if (String(manifest?.Tool).toLowerCase() !== "win11optimizer" || !Number.isInteger(schemaVersion) || schemaVersion < 2
+    || !manifest.SessionId || !RESTORE_SESSION_STATES.has(sessionState)
+    || typeof manifest.CreatedAt !== "string" || !Number.isFinite(Date.parse(manifest.CreatedAt))) {
+    throw new Error("Invalid change manifest metadata");
   }
-  if (collection === "Service") return Array.isArray(manifest.ServiceChanges) ? manifest.ServiceChanges : [];
-  return Array.isArray(manifest.Operations) ? manifest.Operations : [];
+
+  const ids = new Set();
+  const sequences = new Set();
+  let unrestored = false;
+  const registryKey = Object.hasOwn(manifest, "RegistryChanges") ? "RegistryChanges" : "Changes";
+  for (const [key, countKey] of [[registryKey, "RegistryChangeCount"], ["ServiceChanges", "ServiceChangeCount"], ["Operations", "OperationCount"]]) {
+    const records = Object.hasOwn(manifest, key) ? manifest[key] : [];
+    if (!Array.isArray(records) || (Object.hasOwn(manifest, countKey) && String(manifest[countKey]) !== String(records.length))) {
+      throw new Error("Invalid change manifest collection");
+    }
+    for (const record of records) {
+      const id = String(record?.Id ?? "").toLowerCase();
+      const rawSequence = String(record?.Sequence ?? "").trim();
+      const sequence = Number(rawSequence);
+      const state = String(record?.Status).toLowerCase();
+      if (!id.trim() || ids.has(id) || !/^\+?\d+$/.test(rawSequence) || sequence < 1 || sequence > 0x7fffffff
+        || sequences.has(sequence) || !RESTORE_RECORD_STATES.has(state)) throw new Error("Invalid change manifest record");
+      ids.add(id);
+      sequences.add(sequence);
+      if (state !== "restored") unrestored = true;
+    }
+  }
+  if ((Object.hasOwn(manifest, "ChangeCount") && String(manifest.ChangeCount) !== String(ids.size))
+    || (sessionState === "restored" && unrestored)) throw new Error("Inconsistent change manifest");
+  return unrestored;
 }
 
 function getRestoreAvailability(dataDirectory = CONFIG_DIR) {
   if (!fs.existsSync(dataDirectory)) return { available: false };
 
   const entries = fs.readdirSync(dataDirectory, { withFileTypes: true });
-  const restorableChanges = [];
+  let available = false;
   let invalidCount = 0;
   for (const entry of entries) {
     if (!entry.isFile() || !CHANGES_FILE_PATTERN.test(entry.name)) continue;
     try {
       const manifest = JSON.parse(fs.readFileSync(path.join(dataDirectory, entry.name), "utf8"));
-      const schemaVersion = Number(manifest.SchemaVersion);
-      if (manifest.Tool !== "Win11Optimizer" || !Number.isFinite(schemaVersion) || schemaVersion < 2 || !manifest.SessionId) {
-        throw new Error(`Unsupported or untrusted change manifest: ${entry.name}`);
-      }
-
-      const unrestoredCount = ["Registry", "Service", "Operation"]
-        .flatMap((collection) => getManifestRecords(manifest, collection))
-        .filter((record) => String(record?.Status) !== "Restored")
-        .length;
-      if (String(manifest.Status) === "Restored") {
-        if (unrestoredCount > 0) throw new Error(`Inconsistent change manifest: ${entry.name}`);
-        continue;
-      }
-      if (unrestoredCount === 0) continue;
-
-      const createdAt = Date.parse(manifest.CreatedAt);
-      if (Number.isNaN(createdAt)) throw new Error(`Invalid change manifest creation time: ${entry.name}`);
-      restorableChanges.push(createdAt);
+      if (hasUnrestoredManifestRecords(manifest)) available = true;
     } catch {
       invalidCount++;
     }
   }
 
-  const result = { available: restorableChanges.length > 0 };
-  if (invalidCount > 0) result.invalidCount = invalidCount;
-  return result;
+  if (invalidCount > 0) return { available: false, invalidCount, code: "INVALID_RESTORE_HISTORY" };
+  return { available };
 }
 
-async function handleAPI(req, res, url) {
+function respondUnavailableRestore(res, { allowEmpty = false } = {}) {
+  const availability = getRestoreAvailability();
+  const invalid = availability.code === "INVALID_RESTORE_HISTORY";
+  if (availability.available || (allowEmpty && !invalid)) return false;
+  json(res, 409, {
+    success: false,
+    code: invalid ? availability.code : "NO_RESTORE_RECORD",
+    error: invalid ? "Optimization history could not be verified" : "No restorable optimization record was found",
+  });
+  return true;
+}
+
+async function handleAPI(req, res, url, monitor) {
   authorizeAPI(req);
 
   if (req.method === "OPTIONS") {
@@ -968,16 +1419,24 @@ async function handleAPI(req, res, url) {
   }
 
   if (url.pathname === "/api/status" && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
     const requestedOperationId = url.searchParams.get("operationId");
-    if (requestedOperationId && requestedOperationId !== execState.operationId) {
+    const status = requestedOperationId && requestedOperationId === latestQuickExecution?.operationId ? latestQuickExecution : execState;
+    if (requestedOperationId && requestedOperationId !== status.operationId) {
       throw new HttpError(409, "Operation status is no longer available");
     }
-    json(res, 200, execState);
+    json(res, 200, status);
     return;
   }
 
   if (url.pathname === "/api/runtime" && req.method === "GET") {
     json(res, 200, getRuntimePayload());
+    return;
+  }
+  if (url.pathname === "/api/runtime/retry" && req.method === "POST") {
+    if (url.search || Object.keys(await parseBody(req)).length) throw new HttpError(400, "Runtime retry does not accept parameters");
+    res.setHeader("Cache-Control", "no-store");
+    json(res, 200, await retryRuntimeInitialization());
     return;
   }
 
@@ -1004,6 +1463,22 @@ async function handleAPI(req, res, url) {
     return;
   }
 
+  const readPerformance = url.pathname === "/api/performance" && req.method === "GET";
+  const refreshPerformance = url.pathname === "/api/performance/refresh" && req.method === "POST";
+  if (readPerformance || refreshPerformance) {
+    if (refreshPerformance && (url.search || Object.keys(await parseBody(req)).length)) {
+      throw new HttpError(400, "Performance refresh does not accept parameters");
+    }
+    await awaitRuntimeReady();
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      json(res, 200, await (refreshPerformance ? monitor.refresh() : monitor.read()));
+    } catch (error) {
+      json(res, 503, { error: "Performance detection failed", detail: error.message });
+    }
+    return;
+  }
+
   if (url.pathname === "/api/status/all" && req.method === "GET") {
     await awaitRuntimeReady();
     const modulePath = path.join(SCRIPTS_DIR, "modules", "SystemStatus.psm1");
@@ -1014,6 +1489,67 @@ async function handleAPI(req, res, url) {
       json(res, 200, JSON.parse(result.stdout.trim()));
     } catch (error) {
       json(res, 503, { error: "System status detection failed", detail: error.message });
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/quick-optimize" && req.method === "POST") {
+    const body = await parseBody(req);
+    if (url.search || Object.keys(body).length) throw new HttpError(400, "Quick optimization does not accept parameters");
+    assertMutationRuntime();
+    if (!mutationsEnabled()) throw new HttpError(503, "Quick optimization requires the packaged application");
+    if (quickOptimizationWorker) throw new HttpError(409, "A temporary quick optimization is still active");
+
+    const operation = beginOperation("quick-optimize", "Checking CPU and memory pressure...");
+    if (!operation) throw new HttpError(409, `Another operation is running: ${activeOperation.name}`);
+    try {
+      json(res, 200, await runQuickOptimization(operation));
+    } catch (error) {
+      appendLog(`[ERR] ${error.message}`);
+      finishOperation(operation, 1, QUICK_OPTIMIZE_MESSAGES.get("failed"));
+      console.error("[server]", error);
+      json(res, 500, { error: error.message || "Internal server error", operationId: operation.id });
+    }
+    return;
+  }
+
+  const quickStatus = url.pathname.match(/^\/api\/quick-optimize\/([0-9a-f-]+)$/i);
+  if (quickStatus && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
+    const result = latestQuickExecution?.result;
+    if (latestQuickExecution?.operationId !== quickStatus[1] || typeof result?.restorationPending !== "boolean") {
+      throw new HttpError(404, "Quick optimization restoration status is unavailable");
+    }
+    json(res, 200, result.restoration);
+    return;
+  }
+
+  if (url.pathname === "/api/resource-action" && req.method === "POST") {
+    const body = await parseBody(req);
+    if (!new Set(["wslShutdown", "memReductStop"]).has(body.action)) throw new HttpError(400, "Unsupported resource action");
+    assertMutationRuntime();
+    const message = body.action === "wslShutdown" ? "Stopping WSL and Docker resources..." : "Stopping Mem Reduct...";
+    const operation = beginOperation("resource", message, body.operationId);
+    if (!operation) throw new HttpError(409, `Another operation is running: ${activeOperation.name}`);
+    try {
+      const result = body.action === "wslShutdown"
+        ? await runNative(WSL_EXE, ["--shutdown"], 30_000)
+        : await runPowerShell(STOP_MEM_REDUCT_COMMAND, 30_000);
+      appendLog(...result.stdout.split(/\r?\n/).filter(Boolean));
+      if (result.stderr) appendLog(...result.stderr.split(/\r?\n/).filter(Boolean).map((line) => `[ERR] ${line}`));
+      const successMessage = body.action === "wslShutdown" ? "WSL and Docker resources stopped" : "Mem Reduct stopped";
+      const errorMessage = body.action === "wslShutdown" ? "Unable to stop WSL resources" : "Unable to stop Mem Reduct";
+      finishOperation(operation, result.code, result.code === 0 ? successMessage : errorMessage);
+      json(res, result.code === 0 ? 200 : 500, {
+        success: result.code === 0,
+        action: body.action,
+        output: result.stdout,
+        error: result.code === 0 ? undefined : result.stderr,
+      });
+    } catch (error) {
+      appendLog(`[ERR] ${error.message}`);
+      finishOperation(operation, 1, body.action === "wslShutdown" ? "Unable to stop WSL resources" : "Unable to stop Mem Reduct");
+      throw error;
     }
     return;
   }
@@ -1118,14 +1654,13 @@ async function handleAPI(req, res, url) {
     assertMutationRuntime();
     let args;
     if (body.useSystemRestore === true) {
+      if (!body.changesFile && respondUnavailableRestore(res, { allowEmpty: true })) return;
       args = ["-UseSystemRestore"];
+      if (body.changesFile) args.push("-ChangesJsonPath", resolveChangesFile(body.changesFile));
     } else if (body.changesFile) {
       args = ["-ChangesJsonPath", resolveChangesFile(body.changesFile)];
     } else {
-      if (!getRestoreAvailability().available) {
-        json(res, 409, { success: false, code: "NO_RESTORE_RECORD", error: "No restorable optimization record was found" });
-        return;
-      }
+      if (respondUnavailableRestore(res)) return;
       args = [];
     }
     args.push("-LogDir", CONFIG_DIR);
@@ -1136,10 +1671,7 @@ async function handleAPI(req, res, url) {
 
   if (url.pathname === "/api/uninstall" && req.method === "POST") {
     await awaitRuntimeReady();
-    if (!getRestoreAvailability().available) {
-      json(res, 409, { success: false, code: "NO_RESTORE_RECORD", error: "No restorable optimization record was found" });
-      return;
-    }
+    if (respondUnavailableRestore(res)) return;
     assertMutationRuntime();
     const result = await runExclusive("uninstall", "Removing optimizer changes...", path.join(SCRIPTS_DIR, "uninstall.ps1"), ["-Confirm", "-LogDir", CONFIG_DIR]);
     json(res, result.code === 0 ? 200 : 500, { success: result.code === 0, output: result.stdout, error: result.code === 0 ? undefined : result.stderr });
@@ -1147,6 +1679,7 @@ async function handleAPI(req, res, url) {
   }
 
   if (url.pathname === "/api/snapshots" && req.method === "GET") {
+    await awaitRuntimeReady();
     const files = fs.existsSync(CONFIG_DIR)
       ? fs.readdirSync(CONFIG_DIR).filter((name) => /^pre_optimize_[\d_-]+\.json$/i.test(name))
       : [];
@@ -1169,6 +1702,7 @@ async function handleAPI(req, res, url) {
   }
 
   if (url.pathname === "/api/snapshot" && req.method === "POST") {
+    await awaitRuntimeReady();
     const snapshot = validateSnapshotBody(await parseBody(req));
     const fileName = `pre_optimize_${timestampFilePart(snapshot.timestamp)}.json`;
     writeJsonAtomic(path.join(CONFIG_DIR, fileName), snapshot);
@@ -1178,6 +1712,7 @@ async function handleAPI(req, res, url) {
 
   const deleteMatch = url.pathname.match(/^\/api\/snapshots\/([^/]+)$/);
   if (deleteMatch && req.method === "DELETE") {
+    await awaitRuntimeReady();
     let timestamp;
     try {
       timestamp = decodeURIComponent(deleteMatch[1]);
@@ -1199,21 +1734,21 @@ async function handleAPI(req, res, url) {
   throw new HttpError(404, "API endpoint not found");
 }
 
-async function handleRequest(req, res) {
+async function handleRequest(req, res, monitor) {
   const localPort = authorizeLoopbackHost(req);
   const url = new URL(req.url || "/", `http://${HOST}:${localPort}`);
 
   if (url.pathname.startsWith("/api/")) {
-    await handleAPI(req, res, url);
+    await handleAPI(req, res, url, monitor);
     return;
   }
 
   await serveStatic(req, res, url);
 }
 
-function createServer() {
-  return http.createServer((req, res) => {
-    handleRequest(req, res).catch((error) => {
+function createServer(monitor = createPerformanceMonitor(spawnPerformanceWorker, terminateProcessTree)) {
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res, monitor).catch((error) => {
       if (res.headersSent) {
         res.destroy();
         return;
@@ -1223,6 +1758,7 @@ function createServer() {
       json(res, status, { error: error.message || "Internal server error" });
     });
   });
+  return server.once("close", () => { void monitor.close(); });
 }
 
 function openBrowser(sessionUrl) {
@@ -1242,16 +1778,21 @@ function openBrowser(sessionUrl) {
   }
 }
 
-function createCloseHandler(server) {
+function createCloseHandler(server, monitor) {
   let closePromise = null;
   return () => {
     if (closePromise) return closePromise;
+    const closeMonitor = monitor.close();
     const closeServer = server.listening
       ? new Promise((resolve, reject) => {
         server.close((error) => error ? reject(error) : resolve());
       })
       : Promise.resolve();
-    closePromise = Promise.all([closeServer, terminateAllPowerShellTrees()]).then(() => undefined);
+    closePromise = Promise.allSettled([closeServer, closeMonitor, terminateAllPowerShellTrees(), requestQuickRestoration(quickOptimizationWorker)])
+      .then((results) => {
+        const errors = results.filter(({ status }) => status === "rejected").map(({ reason }) => reason);
+        if (errors.length) throw new AggregateError(errors, "Unable to close all optimizer operations");
+      });
     return closePromise;
   };
 }
@@ -1294,8 +1835,9 @@ function startServer(options = {}) {
   }
   const shouldOpenBrowser = options.openBrowser !== false;
   const shouldInstallShutdownHandlers = options.installShutdownHandlers !== false;
-  const server = createServer();
-  const close = createCloseHandler(server);
+  const monitor = createPerformanceMonitor(spawnPerformanceWorker, terminateProcessTree);
+  const server = createServer(monitor);
+  const close = createCloseHandler(server, monitor);
 
   return new Promise((resolve, reject) => {
     const handleError = (error) => reject(error);
@@ -1338,7 +1880,8 @@ module.exports = {
   SYSTEM_ROOT,
   get HAS_ADMIN_PRIVILEGES() { return runtimeState.administrator; },
   HOST,
-  ICACLS_EXE,
+  buildSecureDirectoryCommand,
+  cancelQuickOptimizationBeforeApply,
   IS_PACKAGED,
   PACKAGE_VERSION,
   PORT,
@@ -1347,14 +1890,17 @@ module.exports = {
   SESSION_HEADER,
   SESSION_TOKEN,
   SHUTDOWN_EXE,
+  WSL_EXE,
   TASKKILL_EXE,
   TEST_MODE,
   get MUTATIONS_ENABLED() { return mutationsEnabled(); },
   get SECURE_RUNTIME() { return runtimeState.secureRuntime; },
   get SUPPORTED_WINDOWS_11() { return runtimeState.supportedWindows11; },
   assertMutationCapabilities,
+  beginOperation,
   buildScriptCommand,
   buildChildEnvironment,
+  createCloseHandler,
   createServer,
   getRuntimePayload,
   initializeRuntime,
@@ -1362,7 +1908,15 @@ module.exports = {
   isWindows11Workstation,
   normalizeWindowsInfo,
   getRestoreAvailability,
+  readQuickOptimizationResult,
+  readQuickRestorationStatus,
+  recoverQuickOptimizationAtStartup,
+  requestQuickRestoration,
+  retryRuntimeInitialization,
+  STOP_MEM_REDUCT_COMMAND,
+  spawnQuickOptimizationWorker,
   resolveChangesFile,
+  runQuickOptimization,
   runPowerShell,
   runSingleFlight,
   startServer,

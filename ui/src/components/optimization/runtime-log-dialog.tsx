@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Loader2, Terminal } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -16,12 +17,14 @@ interface ExecutionStatus {
 
 interface RuntimeLogDialogProps {
   open: boolean;
+  operationId?: string;
   onOpenChange: (open: boolean) => void;
   onReturnFocus?: () => void;
 }
 
 const OPERATION_LABELS: Record<string, string> = {
   optimize: "执行优化",
+  "quick-optimize": "一键优化",
   restore: "恢复设置",
   uninstall: "撤销优化",
   backup: "创建备份",
@@ -34,7 +37,7 @@ function getLogLineClass(line: string) {
   return "text-gray-300";
 }
 
-export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeLogDialogProps) {
+export function RuntimeLogDialog({ open, operationId, onOpenChange, onReturnFocus }: RuntimeLogDialogProps) {
   const [status, setStatus] = useState<ExecutionStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -47,6 +50,7 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
     const controller = new AbortController();
     let requestInFlight = false;
     let loaded = false;
+    const path = operationId ? `/api/status?operationId=${encodeURIComponent(operationId)}` : "/api/status";
     followLogRef.current = true;
     setStatus(null);
     setLoading(true);
@@ -56,18 +60,19 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
       if (requestInFlight) return;
       requestInFlight = true;
       try {
-        const response = await apiFetch("/api/status", { signal: controller.signal });
+        const response = await apiFetch(path, { signal: controller.signal });
         if (!response.ok) throw new Error("Status API unavailable");
         const nextStatus = await response.json() as ExecutionStatus;
+        if (controller.signal.aborted) return;
         setStatus(nextStatus);
         setError("");
-      } catch (loadError) {
-        if (!(loadError instanceof DOMException && loadError.name === "AbortError")) {
+      } catch {
+        if (!controller.signal.aborted) {
           setError("无法读取运行日志，请稍后重试。");
         }
       } finally {
         requestInFlight = false;
-        if (!loaded) {
+        if (!controller.signal.aborted && !loaded) {
           loaded = true;
           setLoading(false);
         }
@@ -80,7 +85,7 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
       controller.abort();
       window.clearInterval(interval);
     };
-  }, [open]);
+  }, [open, operationId]);
 
   const operationLabel = status?.operation
     ? OPERATION_LABELS[status.operation] ?? status.operation
@@ -102,18 +107,17 @@ export function RuntimeLogDialog({ open, onOpenChange, onReturnFocus }: RuntimeL
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><Terminal className="size-5" />运行日志</DialogTitle>
-          <DialogDescription>显示本次服务启动后最近一次系统操作的输出。</DialogDescription>
+          <DialogDescription>{operationId ? "显示此系统操作的输出。" : "显示本次服务启动后最近一次系统操作的输出。"}</DialogDescription>
         </DialogHeader>
         <div className="min-w-0 space-y-3">
           <div className="flex items-center justify-between gap-3 text-sm">
-            <span className="truncate text-muted-foreground">最近操作：<span className="text-foreground">{operationLabel}</span></span>
+            <span className="truncate text-muted-foreground">{operationId ? "本次操作" : "最近操作"}：<span className="text-foreground">{operationLabel}</span></span>
             {status?.operation ? <Badge variant={status.phase === "error" ? "destructive" : "outline"}>{stateLabel}</Badge> : null}
           </div>
           {error ? (
-            <div className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3 text-sm text-destructive" role="alert">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span>{error}</span>
-            </div>
+            <Alert variant="destructive" icon={<AlertTriangle />}>
+              {error}
+            </Alert>
           ) : null}
           <div
             ref={logRef}

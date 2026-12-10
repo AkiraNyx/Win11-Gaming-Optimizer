@@ -25,6 +25,9 @@
 - **目标与依赖**：提供保守、平衡、极致和自定义目标，检查硬件条件与配置依赖。
 - **备份与验证**：先保存备份和变更记录，再应用设置并检查结果。
 - **恢复与重试**：保留恢复进度，支持单次恢复和逆序撤销全部未恢复记录。
+- **实时总览**：后台约每秒采样 CPU、可用内存、提交量、分页池及高占用进程，GPU 按独立节奏更新。手动刷新会暂停自动采样，采集一次新数据后恢复。
+- **资源调度**：在实时总览中按需停止 WSL/Docker 或 Mem Reduct，释放开发环境资源并避免后台定时清理干扰趋势；动作经过管理员运行时与操作互斥检查。
+- **一键优化**：重新采样 CPU 和可用内存，检查全系统进程，按压力临时调度符合条件的后台进程。
 
 <p align="center">
   <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@latest/icons/electron/electron-original.svg" alt="Electron" width="28" height="28"> Electron ·
@@ -149,7 +152,7 @@ flowchart TD
 
 ### 数据位置
 
-打包版：`%ProgramData%\Win11Optimizer`；源码预览输出：`config\output`。请保留用于恢复的日志、备份与变更清单。
+打包版输出位于 `%ProgramData%\Win11Optimizer-Protected`，源码预览输出位于 `config\output`。请保留日志、备份与变更清单。新版只读取经过目录权限校验的恢复存储。旧版 `%ProgramData%\Win11Optimizer` 中的文件仍留在原处，旧记录需要先核验来源。
 
 <details>
 <summary>运行文件说明</summary>
@@ -166,6 +169,17 @@ flowchart TD
 </details>
 
 项目未提供可复现的 FPS、帧时间或输入延迟基准；实际效果取决于硬件、驱动、系统版本和游戏，请在自己的环境中验证。
+
+首次打开实时总览后，本地服务用常驻采样进程更新 Windows 性能计数器，并定期获取 GPU 数据。「刷新」等待一份新快照，完成后恢复自动采样。采样失败时界面保留上次成功的数据和时间。实时总览也提供按需停止 WSL 和 Mem Reduct 的操作入口。
+
+「一键优化」扫描全系统进程。CPU 压力符合条件时，可为高负载后台进程启用 EcoQoS。物理内存压力达到调度条件时，可降低少量后台线程的内存优先级，由 Windows 按需回收。调度限于当前用户及交互会话中身份可验证的后台进程。系统与安全组件、服务、其他用户会话、可见窗口和音频应用及相关进程会受保护。调度最多持续 45 秒。优化预设通过「执行优化」应用。
+
+- **物理内存**：间隔约 1.2 秒采样两次。两次可用量均不超过物理内存总量的 17% 与 2.5 GiB 中的较小值时，允许调度。两次均低于总量的 15% 与 4 GiB 中的较小值，且第二次确认 Windows 低内存通知已触发时，也允许调度。对于系统识别到约 15.4 GiB 物理内存的 16 GB 电脑，连续两次剩余约 2.4 GiB 符合第一条条件。只满足部分调度条件时提供预警，两次可用量均低于恢复阈值且同时观察到页面读入和写出时也会预警。缺少成对的物理内存数据时显示未知，其余情况标为内存充足。
+- **提交额度**：使用率达到 90% 或剩余额度不超过 1 GiB 时提示偏紧。达到提交上限，或使用率至少为 95% 且剩余额度不超过 512 MiB 时提示耗尽风险。这些条件用于诊断。详情和运行日志显示采样值、判定原因和符合条件的进程。
+- **主动回收**：物理压力确认后，按工作集大小优先选择经核验的闲置后台进程，每次最多尝试修剪 3 个。每次操作前复核进程活动和保护状态，随后重新采样。Windows 持续报告低内存且驻留文件缓存两次均达到 512 MiB 时，可额外刷新一次系统文件缓存。详情和日志分别记录操作前后及约 1.2 秒复测的可用内存和提交量，并列出待机页和非分页池占用。驻留页可能在应用再次访问时回涨。
+- **提前恢复**：可用量连续两次达到两条调度条件中较高的阈值再加 384 MiB，且采样未检测到 Windows 低内存通知时，恢复线程内存优先级。应用重新进入使用状态、受到保护或调度到期时也会恢复。
+
+一键优化会在每次实际调整前将恢复记录保存到受保护的运行目录。已生效的 CPU 和内存调整分别在对应压力缓解时提前恢复。正常关闭程序时会先请求结束调度并尝试恢复。若恢复进程异常退出，下一次在同一用户会话启动或执行一键优化时会补偿恢复。补偿时会校验进程和线程身份及当前调度值，并在存在未恢复项目时暂停新的临时调度。
 
 ## 开发与构建
 
@@ -194,6 +208,8 @@ Node 测试覆盖配置依赖、预设、服务端和 Electron 启动。PowerShe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\BackupRegistry.Tests.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\GpuOptimization.Tests.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\PowerNetworkRegression.Tests.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\PerformanceStatus.Tests.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\QuickOptimization.Tests.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\RestoreRetry.Tests.ps1
 ```
 
@@ -207,7 +223,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\RestoreRetry.Tes
 .\Build.bat
 ```
 
-脚本校验 Schema 和预设副本，构建 UI，执行 Node/Electron 测试、ESLint 和 TypeScript 检查，再使用 Electron Builder 打包。成功后产物位于 `dist\Win11Optimizer.exe`。
+脚本校验 Schema 和预设副本，构建 UI，执行 Node/Electron 测试、ESLint 和 TypeScript 检查，再使用 Electron Builder 打包。新包通过校验后替换 `dist\Win11Optimizer.exe`，并移除同目录下本工具的旧命名 EXE。打包或校验失败时保留上一份正式产物。若旧文件仍被 Windows 占用，构建会报告清理失败。
 
 <details>
 <summary>项目结构</summary>
