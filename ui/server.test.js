@@ -559,6 +559,17 @@ const quickMemoryFixture = {
   pagesInputPerSecond: 0, pagesOutputPerSecond: null,
   commitLevel: "high", commitChargeBytes: 23 * 1024 ** 3, commitLimitBytes: 22 * 1024 ** 3,
   commitHeadroomBytes: -(1024 ** 3), commitUsageRatio: 23 / 22, eligibleProcessCount: 1,
+  fileCacheResidentBytes: 2 * 1024 ** 3, standbyBytes: 768 * 1024 ** 2, nonpagedBytes: 512 * 1024 ** 2,
+};
+
+const reclaimSample = (availableMiB, cacheMiB) => ({
+  availableBytes: availableMiB * 1024 ** 2,
+  commitChargeBytes: 23 * 1024 ** 3,
+  fileCacheResidentBytes: cacheMiB * 1024 ** 2,
+});
+const quickReclaimFixture = {
+  trimAttempts: 2, trimmed: [{ name: "Test process", pid: 123 }], fileCache: "flushed",
+  before: reclaimSample(1000, 2048), after: reclaimSample(2000, 600), followUp: reclaimSample(1750, 700),
 };
 
 test("quick optimization reads only the published result and rejects invalid, missing, or oversized reports", async (context) => {
@@ -607,6 +618,26 @@ test("quick optimization reads only the published result and rejects invalid, mi
   const noAdjustment = { ...result, outcome: "no-applicable-adjustment", adjustments: [], durationSeconds: 0 };
   fs.writeFileSync(reportPath, JSON.stringify(noAdjustment));
   assert.deepEqual(await readReport(), noAdjustment);
+  const reclaimed = { ...noAdjustment, outcome: "reclaimed", memoryDiagnostics: quickMemoryFixture, memoryReclaim: quickReclaimFixture };
+  fs.writeFileSync(reportPath, JSON.stringify(reclaimed));
+  assert.deepEqual(await readReport(), reclaimed);
+  const interruptedMeasurement = { ...reclaimed, outcome: "failed", memoryReclaim: {
+    ...quickReclaimFixture, after: null, followUp: null,
+  } };
+  fs.writeFileSync(reportPath, JSON.stringify(interruptedMeasurement));
+  assert.deepEqual(await readReport(), interruptedMeasurement);
+  for (const invalid of [
+    { ...reclaimed, memoryReclaim: undefined },
+    { ...reclaimed, outcome: "no-pressure" },
+    { ...reclaimed, memoryPressure: false, memoryDiagnostics: undefined },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, trimAttempts: 4 } },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, trimmed: [quickReclaimFixture.trimmed[0], quickReclaimFixture.trimmed[0]] } },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, after: null } },
+    { ...reclaimed, memoryReclaim: { ...quickReclaimFixture, trimmed: [], fileCache: "failed" } },
+  ]) {
+    fs.writeFileSync(reportPath, JSON.stringify(invalid));
+    await assert.rejects(readReport(), /invalid result/);
+  }
   const pending = {
     ...noAdjustment,
     outcome: "failed",
@@ -704,7 +735,8 @@ test("quick restoration keeps its result and log through another operation and a
           report = filename;
           fs.writeFileSync(report, JSON.stringify({ outcome: "applied", cpuPercent: 90, availableMB: 1000,
             cpuPressure: true, memoryPressure: true, adjustments: targets, durationSeconds: 45,
-            coverage: { scanned: 4, protected: 1, eligible: 1 }, memoryDiagnostics: ${JSON.stringify(quickMemoryFixture)} }));
+            coverage: { scanned: 4, protected: 1, eligible: 1 }, memoryDiagnostics: ${JSON.stringify(quickMemoryFixture)},
+            memoryReclaim: ${JSON.stringify(quickReclaimFixture)} }));
           return worker;
         });
         assert.deepEqual({ operationId: result.operationId, restorationPending: result.restorationPending },
@@ -734,6 +766,8 @@ test("quick restoration keeps its result and log through another operation and a
         assert.ok(status.log.includes("[ERR] Test restoration diagnostic"));
         assert.ok(status.log.some(line => line.includes("Physical memory high (windows-low-and-sustained)")));
         assert.ok(status.log.some(line => line.includes("page input 0 pages/s, page output unknown")));
+        assert.ok(status.log.some(line => line.includes("Working-set trims 1/2: Test process (PID 123). System file cache: flushed.")));
+        assert.ok(status.log.some(line => line.includes("Available RAM drop at follow-up: 250.0 MiB")));
         assert.ok(status.log.some(line => line.includes("pressure eased and the thread priority adjustments were restored")));
         assert.deepEqual(await read("/api/quick-optimize/" + quick.id), restoration);
         assert.equal((await read("/api/status")).operationId, other.id);

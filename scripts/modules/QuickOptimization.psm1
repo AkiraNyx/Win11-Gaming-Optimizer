@@ -10,6 +10,7 @@ $script:memoryPressurePolicy = @{
     CommitWarningHeadroom = 1GB
     CommitHighRatio = 0.95
     CommitHighHeadroom = 512MB
+    MinimumResidentFileCache = 512MB
 }
 
 function Initialize-QuickOptimizationNative {
@@ -57,6 +58,17 @@ namespace Win11Optimizer {
             public UIntPtr PeakWorkingSet, WorkingSet, PeakPagedPool, PagedPool,
                 PeakNonpagedPool, NonpagedPool, Pagefile, PeakPagefile;
         }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Luid {
+            public uint Low;
+            public int High;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TokenPrivileges {
+            public uint Count;
+            public Luid Id;
+            public uint Attributes;
+        }
 
         private const int ThreadMemoryPriority = 0;
         private const int ProcessPowerThrottling = 4;
@@ -67,8 +79,11 @@ namespace Win11Optimizer {
         private const uint BelowNormalMemory = 4;
         private const uint QueryProcessAccess = 0x00100000 | 0x1000;
         private const uint ProcessAccess = 0x00100000 | 0x1000 | 0x0200;
+        private const uint ProcessSetQuota = 0x0100;
         private const uint ThreadAccess = 0x00100000 | 0x0800 | 0x0020;
         private const uint TokenQuery = 0x0008;
+        private const uint TokenAdjustPrivileges = 0x0020;
+        private const uint PrivilegeEnabled = 0x0002;
         private const uint WaitSignaled = 0;
         private const uint WaitTimeout = 258;
         private const int NoMoreFiles = 18;
@@ -86,6 +101,7 @@ namespace Win11Optimizer {
         [DllImport("kernel32.dll")] private static extern bool GetSystemTimes(out FileTime idle, out FileTime kernel, out FileTime user);
         [DllImport("kernel32.dll")] private static extern ushort GetActiveProcessorGroupCount();
         [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+        [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll")] private static extern int GetCurrentProcessId();
         [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool Process32FirstW(SafeFileHandle snapshot, ref ProcessEntry entry);
@@ -94,10 +110,18 @@ namespace Win11Optimizer {
         [DllImport("kernel32.dll")] private static extern bool IsProcessCritical(SafeProcessHandle process, out bool critical);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref uint size);
         [DllImport("kernel32.dll")] private static extern bool K32GetProcessMemoryInfo(SafeProcessHandle process, ref ProcessMemory memory, uint size);
+        [DllImport("kernel32.dll")] private static extern bool K32EmptyWorkingSet(SafeProcessHandle process);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetSystemFileCacheSize(UIntPtr minimum, UIntPtr maximum, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
         [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(SafeProcessHandle process, out FileTime created, out FileTime exited, out FileTime kernel, out FileTime user);
         [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(SafeHandle handle, uint milliseconds);
         [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool LookupPrivilegeValue(string system, string name, out Luid id);
+        [DllImport("advapi32.dll", SetLastError = true)] private static extern bool AdjustTokenPrivileges(SafeAccessTokenHandle token, bool disableAll,
+            ref TokenPrivileges state, uint size, out TokenPrivileges previous, out uint returnSize);
+        [DllImport("advapi32.dll", SetLastError = true)] private static extern bool AdjustTokenPrivileges(SafeAccessTokenHandle token, bool disableAll,
+            ref TokenPrivileges state, uint size, IntPtr previous, IntPtr returnSize);
         [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeWaitHandle OpenThread(uint access, bool inherit, int tid);
         [DllImport("kernel32.dll")] private static extern bool GetThreadTimes(SafeWaitHandle thread, out FileTime created, out FileTime exited, out FileTime kernel, out FileTime user);
@@ -211,6 +235,70 @@ namespace Win11Optimizer {
             finally { CloseHandle(token); }
         }
 
+        private static bool IsCurrentUser(string userSid) {
+            using (var identity = WindowsIdentity.GetCurrent()) {
+                return identity.User != null && identity.User.Value == userSid;
+            }
+        }
+
+        private static bool IsUnprotectedProcess(SafeProcessHandle process) {
+            bool critical;
+            uint protectionLevel;
+            return IsProcessCritical(process, out critical) && !critical
+                && ReadProtectionLevel(process, ProcessProtectionLevelInfo, out protectionLevel, 4)
+                && protectionLevel == ProtectionLevelNone;
+        }
+
+        public static bool TryTrimWorkingSet(int pid, long createdAt, string userSid, int expectedForeground, Action beforeMutation) {
+            if (beforeMutation == null) throw new ArgumentNullException("beforeMutation");
+            if (pid <= 4 || pid == GetCurrentProcessId() || createdAt <= 0 || !IsCurrentUser(userSid)
+                || expectedForeground == 0 || expectedForeground == pid || ForegroundWindowOwner() != expectedForeground) return false;
+            uint targetSession, workerSession;
+            if (!ProcessIdToSessionId(GetCurrentProcessId(), out workerSession) || workerSession == 0
+                || !ProcessIdToSessionId(pid, out targetSession) || targetSession != workerSession) return false;
+
+            using (var process = OpenProcess(QueryProcessAccess | ProcessSetQuota, false, pid)) {
+                FileTime created, exited, kernel, user;
+                if (process.IsInvalid || WaitForSingleObject(process, 0) != WaitTimeout
+                    || !GetProcessTimes(process, out created, out exited, out kernel, out user) || created.Ticks != createdAt
+                    || ReadOwnerSid(process) != userSid || !IsUnprotectedProcess(process)) return false;
+                beforeMutation();
+                return ForegroundWindowOwner() == expectedForeground && WaitForSingleObject(process, 0) == WaitTimeout && K32EmptyWorkingSet(process);
+            }
+        }
+
+        public static bool TryFlushSystemFileCache(Action beforeMutation) {
+            if (beforeMutation == null) throw new ArgumentNullException("beforeMutation");
+            Luid quotaPrivilege;
+            if (!LookupPrivilegeValue(null, "SeIncreaseQuotaPrivilege", out quotaPrivilege))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            SafeAccessTokenHandle token;
+            if (!OpenProcessToken(GetCurrentProcess(), TokenQuery | TokenAdjustPrivileges, out token))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            using (token) {
+                var enabled = new TokenPrivileges { Count = 1, Id = quotaPrivilege, Attributes = PrivilegeEnabled };
+                TokenPrivileges previous;
+                uint previousSize;
+                bool adjusted = AdjustTokenPrivileges(token, false, ref enabled, (uint)Marshal.SizeOf(typeof(TokenPrivileges)), out previous, out previousSize);
+                int error = Marshal.GetLastWin32Error();
+                if (!adjusted) throw new Win32Exception(error);
+                try {
+                    if (error != 0) throw new Win32Exception(error);
+                    beforeMutation();
+                    var flush = new UIntPtr(UIntPtr.Size == 8 ? UInt64.MaxValue : UInt32.MaxValue);
+                    if (!SetSystemFileCacheSize(flush, flush, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    return true;
+                } finally {
+                    if (previous.Count != 0) {
+                        bool restored = AdjustTokenPrivileges(token, false, ref previous, 0, IntPtr.Zero, IntPtr.Zero);
+                        int restoreError = Marshal.GetLastWin32Error();
+                        if (!restored || restoreError != 0) throw new InvalidOperationException("Unable to restore the file cache privilege (Windows error " + restoreError + ").");
+                    }
+                }
+            }
+        }
+
         public sealed class LoadSample {
             public long CpuTotal, CpuIdle;
             public ulong? MemoryTotal, MemoryAvailable;
@@ -275,9 +363,7 @@ namespace Win11Optimizer {
         public static bool RecoverAdjustment(int pid, long processCreatedAt, string userSid, int tid, long threadCreatedAt) {
             if (pid <= 4 || processCreatedAt <= 0 || tid < 0 || (tid == 0 ? threadCreatedAt != 0 : threadCreatedAt <= 0)
                 || String.IsNullOrEmpty(userSid)) return false;
-            using (var identity = WindowsIdentity.GetCurrent()) {
-                if (identity.User == null || identity.User.Value != userSid) return false;
-            }
+            if (!IsCurrentUser(userSid)) return false;
 
             using (var process = OpenProcess(tid == 0 ? ProcessAccess : QueryProcessAccess, false, pid)) {
                 if (process.IsInvalid) return Marshal.GetLastWin32Error() == InvalidParameter;
@@ -287,13 +373,10 @@ namespace Win11Optimizer {
                 if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) return IsExited(process);
                 if (created.Ticks != processCreatedAt) return true;
 
-                bool critical;
-                uint targetSession, workerSession, protectionLevel;
+                uint targetSession, workerSession;
                 if (ReadOwnerSid(process) != userSid || !ProcessIdToSessionId(pid, out targetSession)
                     || !ProcessIdToSessionId(GetCurrentProcessId(), out workerSession) || targetSession != workerSession
-                    || !IsProcessCritical(process, out critical) || critical
-                    || !ReadProtectionLevel(process, ProcessProtectionLevelInfo, out protectionLevel, 4)
-                    || protectionLevel != ProtectionLevelNone) return IsExited(process);
+                    || !IsUnprotectedProcess(process)) return IsExited(process);
                 if (tid == 0) return RestoreCpu(process);
 
                 using (var thread = OpenThread(ThreadAccess, false, tid)) {
@@ -325,11 +408,7 @@ namespace Win11Optimizer {
                 try {
                     FileTime created, exited, kernel, user;
                     if (process.IsInvalid || !GetProcessTimes(process, out created, out exited, out kernel, out user) || created.Ticks != createdAt) return null;
-                    bool critical;
-                    uint protectionLevel;
-                    if (ReadOwnerSid(process) != userSid || !IsProcessCritical(process, out critical) || critical
-                        || !ReadProtectionLevel(process, ProcessProtectionLevelInfo, out protectionLevel, 4)
-                        || protectionLevel != ProtectionLevelNone) return null;
+                    if (ReadOwnerSid(process) != userSid || !IsUnprotectedProcess(process)) return null;
                     var target = new Target(process, pid);
                     process = null;
                     return target;
@@ -479,6 +558,9 @@ function Get-QuickMemoryDiagnostics($Before, $After) {
         lowMemory = $lowMemory
         pagesInputPerSecond = $pagesIn
         pagesOutputPerSecond = $pagesOut
+        fileCacheResidentBytes = $After['FileCacheResidentBytes']
+        standbyBytes = $After['StandbyBytes']
+        nonpagedBytes = $After['NonpagedBytes']
         commitLevel = $commitLevel
         commitChargeBytes = $charge
         commitLimitBytes = $limit
@@ -490,6 +572,11 @@ function Get-QuickMemoryDiagnostics($Before, $After) {
 
 function Test-QuickMemoryRelief($Memory) {
     return $null -ne $Memory.availableBytes -and $Memory.availableBytes -ge $Memory.recoveryThresholdBytes -and $Memory.lowMemory -ne $true
+}
+
+function Test-QuickFileCachePressure($Memory) {
+    return $Memory.physicalLevel -eq 'high' -and $Memory.lowMemory -eq $true -and
+        $Memory.fileCacheResidentBytes -ge $script:memoryPressurePolicy.MinimumResidentFileCache
 }
 
 function Get-QuickOptimizationPressure {
@@ -536,6 +623,9 @@ function Get-QuickOptimizationLoad {
         PagesOutputPerSecond = if ($metrics) { $metrics.PagesOutputPerSecond } else { $null }
         CommitCharge = if ($metrics) { $metrics.CommitUsedBytes } else { $null }
         CommitLimit = if ($metrics) { $metrics.CommitLimitBytes } else { $null }
+        FileCacheResidentBytes = if ($metrics) { $metrics.FileCacheResidentBytes } else { $null }
+        StandbyBytes = if ($metrics) { $metrics.StandbyBytes } else { $null }
+        NonpagedBytes = if ($metrics) { $metrics.NonpagedBytes } else { $null }
     }
 }
 
@@ -709,4 +799,4 @@ function Get-ActiveMemoryThreads {
     finally { $process.Dispose() }
 }
 
-Export-ModuleMember -Function Initialize-QuickOptimizationNative, Get-QuickOptimizationLoad, Get-QuickOptimizationPressure, Test-QuickMemoryRelief, Get-QuickOptimizationSnapshot, Get-QuickOptimizationProtection, Get-QuickOptimizationPlan, Get-ActiveMemoryThreads, Enter-QuickOptimizationGate
+Export-ModuleMember -Function Initialize-QuickOptimizationNative, Get-QuickOptimizationLoad, Get-QuickOptimizationPressure, Test-QuickMemoryRelief, Test-QuickFileCachePressure, Get-QuickOptimizationSnapshot, Get-QuickOptimizationProtection, Get-QuickOptimizationPlan, Get-ActiveMemoryThreads, Enter-QuickOptimizationGate

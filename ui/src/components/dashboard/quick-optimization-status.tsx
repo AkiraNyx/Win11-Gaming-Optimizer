@@ -1,7 +1,7 @@
 import { AlertTriangle, CheckCircle2, ChevronDown, Loader2, Zap } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import type { QuickMemoryDiagnostics, QuickOptimizationRestoration, QuickOptimizationStartupRestoration, QuickOptimizationState } from "@/types/performance";
+import type { QuickMemoryDiagnostics, QuickMemoryReclaim, QuickOptimizationRestoration, QuickOptimizationStartupRestoration, QuickOptimizationState } from "@/types/performance";
 
 const startupMessages: Record<QuickOptimizationStartupRestoration["outcome"], string> = {
   restored: "已恢复上次调度留下的临时调整。",
@@ -20,11 +20,12 @@ const physicalMemoryMessages: Record<QuickMemoryDiagnostics["physicalReason"], s
   "near-threshold-page-activity": "可用物理内存接近阈值，并观察到页面读写活动。",
 };
 
-function describePhysicalMemory(memory: QuickMemoryDiagnostics, applied: boolean, restoration?: QuickOptimizationRestoration) {
+function describePhysicalMemory(memory: QuickMemoryDiagnostics, applied: boolean, reclaimed: boolean, restoration?: QuickOptimizationRestoration) {
   if (restoration?.outcome !== "unknown" && restoration?.memoryRelieved) return "内存压力已缓解，已恢复线程内存优先级。";
   const observation = physicalMemoryMessages[memory.physicalReason];
   if (memory.physicalLevel !== "high") return observation;
   if (applied) return `${observation}本次已临时降低线程内存优先级。`;
+  if (reclaimed) return observation;
   if (memory.eligibleProcessCount === 0) return `${observation}未找到安全的内存调度目标。`;
   if (memory.eligibleProcessCount === null) return `${observation}尚未确认安全的内存调度目标。`;
   return `${observation}找到候选进程，本次没有应用内存调整。`;
@@ -44,6 +45,46 @@ function formatPageRate(rate: number | null) {
   return rate === null ? "未知" : `${rate} 页/秒`;
 }
 
+const fileCacheMessages: Record<QuickMemoryReclaim["fileCache"], string> = {
+  "not-needed": "压力已缓解",
+  "not-confirmed": "未确认达到刷新条件",
+  flushed: "已刷新",
+  failed: "刷新失败",
+};
+
+function MemoryReclaimDetails({ reclaim }: { reclaim: QuickMemoryReclaim }) {
+  const samples = [reclaim.before, reclaim.after, reclaim.followUp];
+  const series = (key: keyof QuickMemoryReclaim["before"]) => samples.map(sample => formatMemoryBytes(sample?.[key] ?? null)).join(" → ");
+  const after = reclaim.after?.availableBytes;
+  const followUp = reclaim.followUp?.availableBytes;
+  const rebound = after == null || followUp == null ? null : Math.max(after - followUp, 0);
+
+  return (
+    <div className="space-y-1">
+      <dl className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+        <div className="flex gap-1"><dt>工作集修剪</dt><dd>{reclaim.trimmed.length} 个完成 · {reclaim.trimAttempts} 个尝试</dd></div>
+        <div className="flex gap-1"><dt>系统文件缓存</dt><dd>{fileCacheMessages[reclaim.fileCache]}</dd></div>
+      </dl>
+      {reclaim.after && (
+        <>
+          <p>系统采样（回收前 → 回收后 → 短时复测）</p>
+          <dl className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+            <div className="flex gap-1"><dt>可用物理内存</dt><dd>{series("availableBytes")}</dd></div>
+            <div className="flex gap-1"><dt>系统提交量</dt><dd>{series("commitChargeBytes")}</dd></div>
+            <div className="flex gap-1"><dt>文件缓存驻留量</dt><dd>{series("fileCacheResidentBytes")}</dd></div>
+            <div className="flex gap-1"><dt>复测可用内存回落</dt><dd>{formatMemoryBytes(rebound)}</dd></div>
+          </dl>
+        </>
+      )}
+      {reclaim.trimmed.length > 0 && (
+        <ul className="space-y-1" aria-label="已修剪工作集的进程">
+          {reclaim.trimmed.map(({ name, pid }) => <li key={pid} className="wrap-anywhere">{name}（PID {pid}）</li>)}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function statusMessage(state: QuickOptimizationState): string | null {
   if (state === null) return null;
   if (state === "pending") return "正在采样负载并检查全系统进程…";
@@ -61,6 +102,8 @@ function statusMessage(state: QuickOptimizationState): string | null {
   switch (state.outcome) {
     case "applied":
       return `已临时调整 ${state.adjustments.length} 个后台进程，最多 ${state.durationSeconds} 秒。应用恢复活动或优化器正常关闭时会提前尝试恢复。异常结束后，下次在同一用户会话启动时会尝试恢复。`;
+    case "reclaimed":
+      return "已执行主动内存回收。";
     case "no-pressure":
       return "当前负载未达到调度条件，无需调整。";
     case "no-eligible-process":
@@ -91,19 +134,22 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
   const unknown = result?.restoration?.outcome === "unknown";
   const deferred = startup?.outcome === "deferred";
   const memory = result?.memoryDiagnostics;
+  const reclaim = result?.memoryReclaim;
+  const reclaimSucceeded = Boolean(reclaim && (reclaim.trimmed.length > 0 || reclaim.fileCache === "flushed"));
+  const cacheFailed = reclaim?.fileCache === "failed";
   const adjustments = result?.adjustments ?? [];
   const memoryApplied = adjustments.some((adjustment) => adjustment.memory);
   const commitMessage = memory?.commitLevel === "high" ? (
     memory.commitHeadroomBytes !== null && memory.commitHeadroomBytes <= 0 ? "系统提交额度已达到上限。" : "系统提交额度存在耗尽风险。"
   ) : memory?.commitLevel === "warning" ? "系统提交额度偏紧，存在内存分配风险。" : null;
   const warning = unknown || deferred || state === "operation-busy" || result?.outcome === "sample-unavailable"
-    || memory?.physicalLevel === "warning" || (memory?.physicalLevel === "high" && !memoryApplied) || !!commitMessage;
-  const showLog = failed || unknown || deferred;
-  const succeeded = result?.outcome === "applied" || startup?.outcome === "restored";
+    || memory?.physicalLevel === "warning" || (memory?.physicalLevel === "high" && !memoryApplied && !reclaimSucceeded) || !!commitMessage || cacheFailed;
+  const showLog = failed || unknown || deferred || cacheFailed;
+  const succeeded = result?.outcome === "applied" || result?.outcome === "reclaimed" || startup?.outcome === "restored";
   const variant = failed ? "destructive" : warning ? "warning" : succeeded ? "success" : "default";
   const Icon = failed || warning ? AlertTriangle : succeeded ? CheckCircle2 : Zap;
   const hasMetrics = result && (memory || result.coverage || Number.isFinite(result.cpuPercent) || Number.isFinite(result.availableMB));
-  const hasDetails = hasMetrics || adjustments.length > 0 || remaining.length > 0;
+  const hasDetails = hasMetrics || reclaim || adjustments.length > 0 || remaining.length > 0;
   const memoryMetrics = memory ? [
     ["可用物理内存", `${formatMemoryBytes(memory.availableBytes)} / ${formatMemoryBytes(memory.totalBytes)}（${formatMemoryRatio(memory.availableRatio)}）`],
     ["前次可用物理内存", formatMemoryBytes(memory.previousAvailableBytes)],
@@ -115,6 +161,9 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
     ["页面写出", formatPageRate(memory.pagesOutputPerSecond)],
     ["提交额度", `${formatMemoryBytes(memory.commitChargeBytes)} / ${formatMemoryBytes(memory.commitLimitBytes)}（${formatMemoryRatio(memory.commitUsageRatio)}）`],
     ["剩余提交额度", formatMemoryBytes(memory.commitHeadroomBytes)],
+    ["文件缓存驻留量", formatMemoryBytes(memory.fileCacheResidentBytes)],
+    ["待机页（计入可用内存）", formatMemoryBytes(memory.standbyBytes)],
+    ["非分页池", formatMemoryBytes(memory.nonpagedBytes)],
   ] : [];
 
   return (
@@ -131,13 +180,14 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
     >
       <div role="status" aria-atomic="true">
         <div>{message}</div>
-        {memory && <p className="mt-1 text-muted-foreground">{describePhysicalMemory(memory, memoryApplied, result?.restoration)}</p>}
+        {memory && <p className="mt-1 text-muted-foreground">{describePhysicalMemory(memory, memoryApplied, reclaimSucceeded, result?.restoration)}</p>}
         {commitMessage && <p className="mt-1 text-muted-foreground">{commitMessage}</p>}
       </div>
       {hasDetails && (
         <details className="optimizer-notice-disclosure">
           <summary><ChevronDown className="optimizer-disclosure-chevron size-3.5" aria-hidden="true" />查看调度详情</summary>
           <div className="optimizer-notice-details space-y-2">
+            {reclaim && <MemoryReclaimDetails reclaim={reclaim} />}
             {hasMetrics && (
               <dl className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
                 {result.coverage && (

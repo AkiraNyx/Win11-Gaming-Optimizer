@@ -86,12 +86,14 @@ namespace Win11Optimizer {
             public double? CpuPercent, PagefilePercent, PagesPerSecond;
             public double? CommitUsedBytes, CommitLimitBytes;
             public double? PagesInputPerSecond, PagesOutputPerSecond;
+            public double? FileCacheResidentBytes, StandbyBytes, NonpagedBytes;
             public bool? LowMemory;
         }
 
         public sealed class CounterQuery : IDisposable {
             private IntPtr query, lowMemoryNotification;
             private readonly IntPtr cpu, pagefile, pages, pagesInput, pagesOutput;
+            private readonly IntPtr fileCacheResident, standbyReserve, standbyNormal, standbyCore;
             private readonly bool singleGroup = GetActiveProcessorGroupCount() == 1;
             private readonly bool memoryPressure;
             private bool hasRateBaseline;
@@ -108,6 +110,10 @@ namespace Win11Optimizer {
                         if (memoryPressure) {
                             pagesInput = AddCounter(@"\Memory\Pages Input/sec");
                             pagesOutput = AddCounter(@"\Memory\Pages Output/sec");
+                            fileCacheResident = AddCounter(@"\Memory\System Cache Resident Bytes");
+                            standbyReserve = AddCounter(@"\Memory\Standby Cache Reserve Bytes");
+                            standbyNormal = AddCounter(@"\Memory\Standby Cache Normal Priority Bytes");
+                            standbyCore = AddCounter(@"\Memory\Standby Cache Core Bytes");
                         } else {
                             pagefile = AddCounter(@"\Paging File(_Total)\% Usage");
                             pages = AddCounter(@"\Memory\Pages/sec");
@@ -160,6 +166,7 @@ namespace Win11Optimizer {
                     }
                     try {
                         MemorySample memory = ReadMemory();
+                        result.NonpagedBytes = memory.NonpagedBytes;
                         if (memory.CommitLimitBytes > 0) {
                             result.CommitUsedBytes = memory.CommitUsedBytes;
                             result.CommitLimitBytes = memory.CommitLimitBytes;
@@ -169,6 +176,10 @@ namespace Win11Optimizer {
                     result.CpuPercent = ReadCpuTime();
                 }
                 bool collected = query != IntPtr.Zero && PdhCollectQueryData(query) == 0;
+                if (collected && memoryPressure) {
+                    result.FileCacheResidentBytes = ReadCounter(fileCacheResident);
+                    result.StandbyBytes = ReadCounter(standbyReserve) + ReadCounter(standbyNormal) + ReadCounter(standbyCore);
+                }
                 if (collected && (!memoryPressure || hasRateBaseline)) {
                     if (!singleGroup) result.CpuPercent = ReadCounter(cpu);
                     if (memoryPressure) {

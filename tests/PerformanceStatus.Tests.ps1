@@ -79,12 +79,22 @@ try {
         ($null -ne $second.PagesOutputPerSecond -and $second.PagesOutputPerSecond -lt 0)) {
         throw 'Quick memory telemetry returned a negative page rate'
     }
+    foreach ($reading in @($first, $second)) {
+        foreach ($metric in @('FileCacheResidentBytes', 'StandbyBytes', 'NonpagedBytes')) {
+            $bytes = $reading.$metric
+            if ($null -ne $bytes -and ($bytes -lt 0 -or $bytes -ne [math]::Floor($bytes))) {
+                throw "Quick memory telemetry returned an invalid byte count for $metric"
+            }
+        }
+    }
 } finally {
     $pressureQuery.Dispose()
 }
 $closed = $pressureQuery.Read()
 Assert-Equal $closed.LowMemory $null "Disposal must release the native memory notification"
 Assert-Equal $closed.PagesInputPerSecond $null "Disposal must release the performance query"
+Assert-Equal $closed.FileCacheResidentBytes $null "Disposal must release the file-cache counter"
+Assert-Equal $closed.StandbyBytes $null "Disposal must release the standby counters"
 
 $workerPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\performance-monitor.ps1'
 $start = [Diagnostics.ProcessStartInfo]::new()

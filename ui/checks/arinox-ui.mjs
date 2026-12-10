@@ -149,6 +149,7 @@ async function runNoticeChecks(page) {
     pagesInputPerSecond: 2400, pagesOutputPerSecond: 1400,
     commitLevel: 'normal', commitChargeBytes: 7 * gib, commitLimitBytes: 24 * gib,
     commitHeadroomBytes: 17 * gib, commitUsageRatio: 7 / 24, eligibleProcessCount: null,
+    fileCacheResidentBytes: 1.5 * gib, standbyBytes: 0.75 * gib, nonpagedBytes: 0.5 * gib,
   };
   const pressuredMemory = {
     ...ampleMemory,
@@ -166,6 +167,7 @@ async function runNoticeChecks(page) {
   ];
   let test;
   let restoreOutcome = 'restoring';
+  let restorePolls = 0;
   let failedWithLease = false;
   const quickFixture = route => {
     assert.equal(route.request().method(), 'POST');
@@ -179,6 +181,7 @@ async function runNoticeChecks(page) {
       availableMB: applied || test.eligible ? 1900 : test.availableMB ?? null,
       memoryPressure: test.memoryDiagnostics ? test.memoryDiagnostics.physicalLevel === 'high' : applied || !!test.eligible,
       memoryDiagnostics: test.memoryDiagnostics,
+      memoryReclaim: test.memoryReclaim,
       cpuPressure: applied,
       adjustments: applied ? [{ name: 'TestBackgroundApp', pid: 701, cpu: true, memory: true }] : [],
       durationSeconds: applied ? 45 : 0,
@@ -187,6 +190,7 @@ async function runNoticeChecks(page) {
   };
   const restoreFixture = route => {
     assert.equal(route.request().method(), 'GET');
+    restorePolls++;
     if (restoreOutcome === 'expired') return route.fulfill({ status: 404, json: { error: 'No recent status' } });
     return route.fulfill({ json: {
       outcome: restoreOutcome,
@@ -329,6 +333,23 @@ async function runNoticeChecks(page) {
     test = { outcome: 'no-eligible-process', eligible: 0, memoryDiagnostics: { ...pressuredMemory, eligibleProcessCount: 0 } };
     await quick.click();
     await notice.getByText('未找到安全的内存调度目标。', { exact: false }).waitFor();
+
+    const sample = availableBytes => ({ availableBytes, commitChargeBytes: 19 * gib, fileCacheResidentBytes: 0.5 * gib });
+    const pollsBeforeReclaim = restorePolls;
+    test = { outcome: 'reclaimed', eligible: 1, memoryDiagnostics: pressuredMemory, memoryReclaim: {
+      trimAttempts: 2, trimmed: [{ name: 'ReclaimFixture', pid: 761 }], fileCache: 'flushed',
+      before: sample(2 * gib), after: sample(3 * gib), followUp: sample(2.75 * gib),
+    } };
+    await quick.click();
+    await notice.getByText('已执行主动内存回收。', { exact: true }).waitFor();
+    await notice.locator('summary').press('Enter');
+    await notice.getByRole('list', { name: '已修剪工作集的进程' }).getByText('ReclaimFixture（PID 761）').waitFor();
+    await notice.getByText('已刷新', { exact: true }).waitFor();
+    await notice.getByText('2.00 GiB → 3.00 GiB → 2.75 GiB', { exact: true }).waitFor();
+    await notice.getByText('19.00 GiB → 19.00 GiB → 19.00 GiB', { exact: true }).waitFor();
+    await notice.getByText('256.0 MiB', { exact: true }).waitFor();
+    assert.equal(await quick.getAttribute('aria-busy'), 'false');
+    assert.equal(restorePolls, pollsBeforeReclaim);
 
     test = { httpError: true };
     await quick.click();

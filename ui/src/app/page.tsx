@@ -335,7 +335,7 @@ export default function Home() {
       }
       const result: QuickOptimizationResult = await response.json();
       if (!Array.isArray(result?.adjustments)
-        || !["applied", "no-pressure", "no-eligible-process", "no-applicable-adjustment", "sample-unavailable", "failed"].includes(result.outcome)) {
+        || !["applied", "reclaimed", "no-pressure", "no-eligible-process", "no-applicable-adjustment", "sample-unavailable", "failed"].includes(result.outcome)) {
         throw new Error("Invalid quick optimization response");
       }
       setQuickOptimization((result.outcome === "applied" || result.restorationPending) && !(result.restorationPending && result.operationId)

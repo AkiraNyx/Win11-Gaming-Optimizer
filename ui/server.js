@@ -881,6 +881,7 @@ async function recoverQuickOptimizationAtStartup() {
 
 const QUICK_OPTIMIZE_MESSAGES = new Map([
   ["applied", "Temporary background process adjustments applied"],
+  ["reclaimed", "Active memory reclamation completed"],
   ["no-pressure", "CPU and memory scheduling conditions were not met"],
   ["no-eligible-process", "No eligible background process found"],
   ["no-applicable-adjustment", "No scheduling change could be applied to the eligible background processes"],
@@ -909,6 +910,7 @@ function isQuickMemoryDiagnostics(memory, memoryPressure, coverage) {
       memory.totalBytes, memory.availableBytes, memory.previousAvailableBytes, memory.availableRatio,
       memory.thresholdBytes, memory.sustainedThresholdBytes, memory.recoveryThresholdBytes,
       memory.pagesInputPerSecond, memory.pagesOutputPerSecond, memory.commitChargeBytes, memory.commitLimitBytes, memory.commitUsageRatio,
+      memory.fileCacheResidentBytes, memory.standbyBytes, memory.nonpagedBytes,
     ].every(isNullableQuickMetric)
     && !(memory.availableRatio > 1)
     && (memory.lowMemory === null || typeof memory.lowMemory === "boolean")
@@ -918,13 +920,45 @@ function isQuickMemoryDiagnostics(memory, memoryPressure, coverage) {
       && memory.eligibleProcessCount <= coverage.eligible));
 }
 
+function isQuickMemoryReclaim(reclaim) {
+  const validSample = (sample) => sample && [sample.availableBytes, sample.commitChargeBytes, sample.fileCacheResidentBytes]
+    .every(isNullableQuickMetric);
+  return reclaim && Number.isInteger(reclaim.trimAttempts) && reclaim.trimAttempts >= 0 && reclaim.trimAttempts <= 3
+    && ["not-needed", "not-confirmed", "flushed", "failed"].includes(reclaim.fileCache)
+    && Array.isArray(reclaim.trimmed) && reclaim.trimmed.length <= reclaim.trimAttempts
+    && reclaim.trimmed.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
+      && Number.isSafeInteger(entry.pid) && entry.pid > 0)
+    && new Set(reclaim.trimmed.map(({ pid }) => pid)).size === reclaim.trimmed.length
+    && validSample(reclaim.before)
+    && (reclaim.after === null || validSample(reclaim.after))
+    && (reclaim.followUp === null || (reclaim.after !== null && validSample(reclaim.followUp)));
+}
+
+function formatQuickMemoryMiB(bytes) {
+  return bytes == null ? "unknown" : `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+}
+
 function describeQuickMemoryDiagnostics(memory) {
-  const size = (bytes) => bytes === null ? "unknown" : `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  const size = formatQuickMemoryMiB;
   const ratio = (value) => value === null ? "unknown" : `${(value * 100).toFixed(1)}%`;
   return [
     `Physical memory ${memory.physicalLevel} (${memory.physicalReason}). Available ${size(memory.previousAvailableBytes)} → ${size(memory.availableBytes)} of ${size(memory.totalBytes)} (${ratio(memory.availableRatio)}), Windows notification threshold ${size(memory.thresholdBytes)}, sustained threshold ${size(memory.sustainedThresholdBytes)}, recovery ${size(memory.recoveryThresholdBytes)}.`,
     `Windows low memory ${memory.lowMemory ?? "unknown"}, page input ${memory.pagesInputPerSecond ?? "unknown"} pages/s, page output ${memory.pagesOutputPerSecond ?? "unknown"} pages/s, eligible processes ${memory.eligibleProcessCount ?? "unknown"}.`,
     `Commit ${memory.commitLevel}. Charge ${size(memory.commitChargeBytes)} / ${size(memory.commitLimitBytes)} (${ratio(memory.commitUsageRatio)}), headroom ${size(memory.commitHeadroomBytes)}.`,
+    `Resident file cache ${size(memory.fileCacheResidentBytes)}, standby ${size(memory.standbyBytes)}, nonpaged pool ${size(memory.nonpagedBytes)}.`,
+  ];
+}
+
+function describeQuickMemoryReclaim(reclaim) {
+  const samples = [reclaim.before, reclaim.after, reclaim.followUp];
+  const series = (key) => samples.map((sample) => formatQuickMemoryMiB(sample?.[key])).join(" → ");
+  const targets = reclaim.trimmed.map(({ name, pid }) => `${name} (PID ${pid})`).join(", ");
+  const after = reclaim.after?.availableBytes;
+  const followUp = reclaim.followUp?.availableBytes;
+  const rebound = after == null || followUp == null ? null : Math.max(after - followUp, 0);
+  return [
+    `Working-set trims ${reclaim.trimmed.length}/${reclaim.trimAttempts}${targets ? `: ${targets}` : ""}. System file cache: ${reclaim.fileCache}.`,
+    `System samples (before → after → follow-up): available RAM ${series("availableBytes")}; commit charge ${series("commitChargeBytes")}; resident file cache ${series("fileCacheResidentBytes")}. Available RAM drop at follow-up: ${formatQuickMemoryMiB(rebound)}.`,
   ];
 }
 
@@ -975,6 +1009,8 @@ function parseQuickOptimizationResult(contents) {
     const validPendingRecovery = result?.reason === "pending-restoration"
       ? result.outcome === "failed" && isQuickRecoveryStatus(result.pendingRecovery, ["restore-failed"])
       : result?.reason === undefined && result?.pendingRecovery === undefined;
+    const reclaim = result?.memoryReclaim;
+    const reclaimSucceeded = reclaim?.trimmed?.length > 0 || reclaim?.fileCache === "flushed";
     if (QUICK_OPTIMIZE_MESSAGES.has(result?.outcome)
       && validPendingRecovery
       && result.operationId === undefined && result.restorationPending === undefined
@@ -983,6 +1019,8 @@ function parseQuickOptimizationResult(contents) {
       && validCoverage
       && typeof result.memoryPressure === "boolean" && typeof result.cpuPressure === "boolean"
       && (result.memoryDiagnostics === undefined || isQuickMemoryDiagnostics(result.memoryDiagnostics, result.memoryPressure, coverage))
+      && (reclaim === undefined || (result.memoryPressure && isQuickMemoryReclaim(reclaim)))
+      && (result.outcome === "reclaimed" ? reclaimSucceeded : (!reclaimSucceeded || ["applied", "failed"].includes(result.outcome)))
       && Array.isArray(result.adjustments) && (coverage === undefined || result.adjustments.length <= coverage.eligible)
       && Number.isInteger(result.durationSeconds) && result.durationSeconds >= 0 && result.durationSeconds <= 45
       && result.adjustments.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0
@@ -1119,6 +1157,7 @@ async function runQuickOptimization(operation, spawnWorker = spawnQuickOptimizat
     const message = QUICK_OPTIMIZE_MESSAGES.get(result.outcome);
     appendExecutionLog(status, message);
     if (result.memoryDiagnostics) appendExecutionLog(status, ...describeQuickMemoryDiagnostics(result.memoryDiagnostics));
+    if (result.memoryReclaim) appendExecutionLog(status, ...describeQuickMemoryReclaim(result.memoryReclaim));
     const code = result.outcome === "failed" ? 1 : 0;
     if (result.restorationPending && activeOperation?.id === operation.id) {
       activeOperation = null;

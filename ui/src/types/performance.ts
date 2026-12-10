@@ -19,16 +19,35 @@ export interface QuickMemoryDiagnostics {
   commitHeadroomBytes: number | null;
   commitUsageRatio: number | null;
   eligibleProcessCount: number | null;
+  fileCacheResidentBytes: number | null;
+  standbyBytes: number | null;
+  nonpagedBytes: number | null;
+}
+
+interface QuickMemoryReclaimSample {
+  availableBytes: number | null;
+  commitChargeBytes: number | null;
+  fileCacheResidentBytes: number | null;
+}
+
+export interface QuickMemoryReclaim {
+  trimAttempts: number;
+  trimmed: Array<{ pid: number; name: string }>;
+  fileCache: "not-needed" | "not-confirmed" | "flushed" | "failed";
+  before: QuickMemoryReclaimSample;
+  after: QuickMemoryReclaimSample | null;
+  followUp: QuickMemoryReclaimSample | null;
 }
 
 export interface QuickOptimizationResult {
-  outcome: "applied" | "no-pressure" | "no-eligible-process" | "no-applicable-adjustment" | "sample-unavailable" | "failed";
+  outcome: "applied" | "reclaimed" | "no-pressure" | "no-eligible-process" | "no-applicable-adjustment" | "sample-unavailable" | "failed";
   reason?: "pending-restoration";
   pendingRecovery?: { outcome: "restore-failed"; remaining: QuickOptimizationRestoreStatus["remaining"] };
   cpuPercent: number | null;
   availableMB: number | null;
   memoryPressure: boolean;
   memoryDiagnostics?: QuickMemoryDiagnostics;
+  memoryReclaim?: QuickMemoryReclaim;
   cpuPressure: boolean;
   coverage?: { scanned: number; protected: number; eligible: number };
   adjustments: Array<{ name: string; pid: number; cpu: boolean; memory: boolean }>;

@@ -9,6 +9,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $durationSeconds = 45
+$reclaimLimit = 3
+$idleCpuShare = 0.05
+$reclaimSettleMs = 250
+$reclaimFollowUpMs = 1200
 $startup = [Diagnostics.Stopwatch]::StartNew()
 $result = [ordered]@{
     outcome = 'failed'
@@ -158,6 +162,94 @@ function Test-QuickReleaseRequested {
 
 function Get-QuickActiveProtection($Processes, $Windows, $Audio) {
     Get-QuickOptimizationProtection $Processes (@($Windows) + @($Audio)) @($OwnerProcessId, $PID)
+}
+
+function Get-QuickReclaimSnapshot($Memory) {
+    return [ordered]@{
+        availableBytes = $Memory.availableBytes
+        commitChargeBytes = $Memory.commitChargeBytes
+        fileCacheResidentBytes = $Memory.fileCacheResidentBytes
+    }
+}
+
+function Invoke-QuickMemoryReclaim($Plan, $InitialLoad, $InitialPressure, [Action]$BeforeMutation) {
+    $reclaim = [ordered]@{
+        trimAttempts = 0
+        trimmed = @()
+        fileCache = 'not-confirmed'
+        before = Get-QuickReclaimSnapshot $InitialPressure.memoryDiagnostics
+        after = $null
+        followUp = $null
+    }
+    $result.memoryReclaim = $reclaim
+    $load = $InitialLoad
+    $pressure = $InitialPressure
+    $sampleAge = [Diagnostics.Stopwatch]::StartNew()
+
+    foreach ($entry in ($Plan | Where-Object { $_.Memory -and $_.CpuShare -ge 0 -and $_.CpuShare -le $idleCpuShare } |
+        Sort-Object -Property { $_.Process.WorkingSet } -Descending)) {
+        if (!$pressure.memoryPressure -or $reclaim.trimAttempts -ge $reclaimLimit -or
+            (Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { break }
+
+        $process = $entry.Process
+        $audio = Get-QuickOptimizationActiveAudioProcessIds
+        $fresh = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
+        $elapsed = $sampleAge.Elapsed.TotalSeconds
+        $current = $fresh | Where-Object Id -eq $process.Id | Select-Object -First 1
+        if (!$current -or $current.CreatedAt -ne $process.CreatedAt -or $current.WorkingSet -lt 256MB -or
+            $current.Cpu -lt $process.Cpu -or ($current.Cpu - $process.Cpu) -gt ($idleCpuShare * $elapsed)) { continue }
+        $foreground = [Win11Optimizer.QuickNative]::ForegroundWindowOwner()
+        $windows = [Win11Optimizer.QuickNative]::VisibleWindowOwners()
+        if ($null -eq $windows -or $foreground -eq 0) { throw 'Active windows could not be verified before working-set trim' }
+        $activity = Get-QuickActiveProtection $fresh $windows $audio
+        if ($activity.ContainsKey($process.Id)) { continue }
+
+        $latest = Get-QuickOptimizationLoad $memoryQuery
+        $pressure = Get-QuickOptimizationPressure $load $latest
+        $load = $latest
+        if (!$pressure.memoryPressure) { break }
+        if ([Win11Optimizer.QuickNative]::ForegroundWindowOwner() -ne $foreground) { continue }
+        $reclaim.trimAttempts++
+        if ([Win11Optimizer.QuickNative]::TryTrimWorkingSet($process.Id, $process.CreatedAt, $userSid, $foreground, $BeforeMutation)) {
+            $reclaim.trimmed += [ordered]@{ pid = $process.Id; name = $process.Name }
+        } else { Write-QuickDiagnostic "Unable to trim working set for PID $($process.Id)." }
+        Start-Sleep -Milliseconds $reclaimSettleMs
+        $latest = Get-QuickOptimizationLoad $memoryQuery
+        $pressure = Get-QuickOptimizationPressure $load $latest
+        $load = $latest
+        $reclaim.after = Get-QuickReclaimSnapshot $pressure.memoryDiagnostics
+    }
+
+    if ($pressure.memorySampleAvailable -and !$pressure.memoryPressure) { $reclaim.fileCache = 'not-needed' }
+    if ($pressure.memoryPressure -and (Test-QuickFileCachePressure $InitialPressure.memoryDiagnostics) -and
+        !(Test-QuickReleaseRequested) -and $startup.Elapsed.TotalSeconds -lt 15) {
+        $latest = Get-QuickOptimizationLoad $memoryQuery
+        $pressure = Get-QuickOptimizationPressure $load $latest
+        $load = $latest
+        if ($pressure.memorySampleAvailable -and !$pressure.memoryPressure) { $reclaim.fileCache = 'not-needed' }
+        if ((Test-QuickFileCachePressure $pressure.memoryDiagnostics) -and [Win11Optimizer.QuickNative]::ForegroundWindowOwner() -gt 0) {
+            $reclaim.fileCache = 'failed'
+            try {
+                if ([Win11Optimizer.QuickNative]::TryFlushSystemFileCache($BeforeMutation)) { $reclaim.fileCache = 'flushed' }
+            } catch [System.ComponentModel.Win32Exception] {
+                Write-QuickDiagnostic "Unable to flush the system file cache: $($_.Exception.Message)"
+            }
+            Start-Sleep -Milliseconds $reclaimSettleMs
+            $latest = Get-QuickOptimizationLoad $memoryQuery
+            $pressure = Get-QuickOptimizationPressure $load $latest
+            $load = $latest
+            $reclaim.after = Get-QuickReclaimSnapshot $pressure.memoryDiagnostics
+        }
+    }
+
+    if ($reclaim.after -and !(Test-QuickReleaseRequested) -and $startup.Elapsed.TotalMilliseconds -lt (15000 - $reclaimFollowUpMs)) {
+        Start-Sleep -Milliseconds $reclaimFollowUpMs
+        $latest = Get-QuickOptimizationLoad $memoryQuery
+        $pressure = Get-QuickOptimizationPressure $load $latest
+        $load = $latest
+        $reclaim.followUp = Get-QuickReclaimSnapshot $pressure.memoryDiagnostics
+    }
+    return @{ Load = $load; MemoryPressure = $pressure.memoryPressure }
 }
 
 function Restore-QuickTarget([int]$Index, [bool]$Cpu = $true, [bool]$Memory = $true) {
@@ -321,8 +413,7 @@ try {
         $result.memoryDiagnostics.eligibleProcessCount = @($planResult.Entries | Where-Object Memory).Count
     }
     $plan = @($planResult.Entries | Sort-Object -Property @{ Expression = 'CpuShare'; Descending = $true }, @{ Expression = { $_.Process.WorkingSet }; Descending = $true })
-    if ($plan.Count -eq 0) { return }
-    $result.outcome = 'no-applicable-adjustment'
+    if ($plan.Count -gt 0) { $result.outcome = 'no-applicable-adjustment' }
     $recoveryPath = "$ReportPath.recovery"
     $beforeRecord = [Action[int,long]]{
         param([int]$threadId, [long]$threadCreatedAt)
@@ -348,15 +439,28 @@ try {
             if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { throw 'Quick optimization startup ended before scheduling' }
         }
     }
+    $memoryPressureAfterReclaim = $result.memoryPressure
+    if ($result.memoryPressure) {
+        $reclaimState = Invoke-QuickMemoryReclaim $plan $afterLoad $pressure $beforeMutation
+        $afterLoad = $reclaimState.Load
+        $memoryPressureAfterReclaim = $reclaimState.MemoryPressure
+        if ($result.memoryReclaim.trimmed.Count -gt 0 -or $result.memoryReclaim.fileCache -eq 'flushed') {
+            $result.outcome = 'reclaimed'
+        }
+    }
+    if ($plan.Count -eq 0) { return }
+
     $lease = [Diagnostics.Stopwatch]::StartNew()
     $lastForeground = 0
     $nextProtectionAt = 0
-    $nextAudioAt = 1500
+    $nextAudioAt = if ($result.memoryPressure) { 0 } else { 1500 }
     foreach ($entry in $plan) {
         if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { break }
         $process = $entry.Process
+        $scheduleMemory = $entry.Memory -and $memoryPressureAfterReclaim
+        if (!$entry.Cpu -and !$scheduleMemory) { continue }
         $threads = @()
-        if ($entry.Memory) { $threads = @(Get-ActiveMemoryThreads $process.Id $process.CreatedAt) }
+        if ($scheduleMemory) { $threads = @(Get-ActiveMemoryThreads $process.Id $process.CreatedAt) }
         $foreground = [Win11Optimizer.QuickNative]::ForegroundWindowOwner()
         if ($foreground -eq 0) { throw 'The active Windows desktop is unavailable' }
         if ($foreground -ne $lastForeground -or $lease.Elapsed.TotalMilliseconds -ge $nextProtectionAt) {
@@ -378,10 +482,10 @@ try {
         $lastTarget = $targets.Count
         $targets.Add([pscustomobject]@{
             Id = $process.Id; Name = $process.Name; CreatedAt = $process.CreatedAt; Target = $target
-            CpuPending = $entry.Cpu; MemoryPending = $entry.Memory; RestoreRequired = $false; RestoreError = $null
+            CpuPending = $entry.Cpu; MemoryPending = $scheduleMemory; RestoreRequired = $false; RestoreError = $null
         })
         $target.Apply($entry.Cpu, [int[]]$threads, $beforeMutation, $beforeRecord)
-        if ($entry.Cpu -ne $target.CpuApplied -or $entry.Memory -ne $target.MemoryApplied) {
+        if ($entry.Cpu -ne $target.CpuApplied -or $scheduleMemory -ne $target.MemoryApplied) {
             Restore-QuickTarget $lastTarget (!$target.CpuApplied) (!$target.MemoryApplied)
         }
         if ($target.CpuApplied -or $target.MemoryApplied) {
