@@ -2,13 +2,12 @@ type MemoryPressureLevel = "normal" | "warning" | "high" | "unknown";
 
 export interface QuickMemoryDiagnostics {
   physicalLevel: MemoryPressureLevel;
-  physicalReason: "available" | "sample-incomplete" | "windows-low-and-sustained" | "sustained-low-supply" | "sustained-low" | "brief-low" | "windows-low" | "near-threshold-page-activity";
+  physicalReason: "available" | "sample-incomplete" | "usage-above-half" | "windows-low" | "near-threshold-page-activity";
   totalBytes: number | null;
   availableBytes: number | null;
   previousAvailableBytes: number | null;
   availableRatio: number | null;
   thresholdBytes: number | null;
-  sustainedThresholdBytes: number | null;
   recoveryThresholdBytes: number | null;
   lowMemory: boolean | null;
   pagesInputPerSecond: number | null;

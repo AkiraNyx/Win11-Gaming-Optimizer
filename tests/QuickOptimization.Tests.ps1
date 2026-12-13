@@ -11,12 +11,12 @@ $before = @{ UsesProcessorGroups = $false; CpuTotal = 100; CpuIdle = 10; MemoryT
 $after = @{ UsesProcessorGroups = $false; CpuTotal = 200; CpuIdle = 25; MemoryTotal = 16GB; MemoryAvailable = 1GB; LowMemory = $true }
 $pressure = Get-QuickOptimizationPressure $before $after
 Assert-That ($pressure.cpuPercent -eq 85 -and $pressure.cpuPressure -and $pressure.memoryPressure) 'High CPU and sustained low available memory should trigger independently'
-Assert-That ($pressure.memoryDiagnostics.physicalLevel -eq 'High' -and $pressure.memoryDiagnostics.physicalReason -eq 'windows-low-and-sustained' -and
+Assert-That ($pressure.memoryDiagnostics.physicalLevel -eq 'High' -and $pressure.memoryDiagnostics.physicalReason -eq 'usage-above-half' -and
     $null -eq $pressure.memoryDiagnostics.pagesInputPerSecond -and $null -eq $pressure.memoryDiagnostics.pagesOutputPerSecond) 'Supported native pressure must remain actionable without paging counters and explain its evidence'
-$before.MemoryAvailable = 4GB
+$before.MemoryAvailable = 10GB
 $before.LowMemory = $false
 $brief = Get-QuickOptimizationPressure $before $after
-Assert-That (!$brief.memoryPressure -and $brief.memoryDiagnostics.physicalLevel -eq 'Warning') 'One brief low memory reading and notification should only warn'
+Assert-That ($brief.memoryPressure) 'The latest reading above half should allow scheduling'
 $missingLoad = @{ UsesProcessorGroups = $false; CpuTotal = 0; CpuIdle = 0; MemoryTotal = 0 }
 $unavailable = Get-QuickOptimizationPressure $missingLoad $missingLoad
 Assert-That ($null -eq $unavailable.cpuPercent -and $null -eq $unavailable.availableMB -and !$unavailable.memoryPressure -and !$unavailable.cpuPressure) 'Missing readings should not be treated as pressure'
@@ -32,38 +32,26 @@ Assert-That ($groupPressure.cpuPercent -eq 42 -and !$groupPressure.cpuPressure) 
 $grouped.CpuPercent = $null
 Assert-That ($null -eq (Get-QuickOptimizationPressure $before $grouped).cpuPercent) 'A missing combined sample must not fall back to the primary group'
 
-$normalBefore = @{ UsesProcessorGroups = $true; CpuPercent = 25; MemoryTotal = 20GB; MemoryAvailable = 6GB; LowMemory = $false }
+$normalBefore = @{ UsesProcessorGroups = $true; CpuPercent = 25; MemoryTotal = 20GB; MemoryAvailable = 12GB; LowMemory = $false }
 $normalAfter = $normalBefore.Clone()
 $normalAfter.PagesInputPerSecond = 20000
 $normalAfter.PagesOutputPerSecond = 10000
 $normal = Get-QuickOptimizationPressure $normalBefore $normalAfter
 Assert-That ($normal.memoryDiagnostics.physicalLevel -eq 'Normal' -and !$normal.memoryPressure -and
-    $normal.memoryDiagnostics.availableRatio -eq 0.3) 'Intense page traffic with enough reusable RAM is not pressure'
+    $normal.memoryDiagnostics.availableRatio -eq 0.6) 'Intense page traffic with enough reusable RAM is not pressure'
 $normalAfter.LowMemory = $true
 $notificationOnly = Get-QuickOptimizationPressure $normalBefore $normalAfter
 Assert-That ($notificationOnly.memoryDiagnostics.physicalLevel -eq 'Warning' -and !$notificationOnly.memoryPressure) 'The native signal alone must not broaden the two-sample availability threshold'
 $normalAfter.LowMemory = $false
 
 $reportedLow = $normalBefore.Clone()
-$reportedLow.MemoryTotal = [long]15.4GB
-$reportedLow.MemoryAvailable = [long]2.4GB
-$reportedLow.CommitCharge = 32GB
-$reportedLow.CommitLimit = 40GB
-$sustained = Get-QuickOptimizationPressure $reportedLow $reportedLow
-Assert-That ($sustained.memoryPressure -and !$sustained.cpuPressure -and $sustained.memoryDiagnostics.physicalReason -eq 'sustained-low-supply' -and
-    $sustained.memoryDiagnostics.sustainedThresholdBytes -eq 2.5GB -and $sustained.memoryDiagnostics.commitUsageRatio -eq 0.8) 'Two 2.4 GiB readings with 15.4 GiB usable and 80 percent commit should be schedulable without the native notification'
-$aboveSustained = $reportedLow.Clone()
-$aboveSustained.MemoryAvailable = 2.5GB + 1
-$briefSustained = Get-QuickOptimizationPressure $aboveSustained $reportedLow
-Assert-That (!$briefSustained.memoryPressure -and $briefSustained.memoryDiagnostics.physicalReason -eq 'brief-low') 'A single reading below the sustained threshold should only warn'
-$reportedLow.LowMemory = $null
-$reportedLow.MemoryAvailable = 2.5GB
-Assert-That ((Get-QuickOptimizationPressure $reportedLow $reportedLow).memoryPressure) 'The exact sustained threshold is actionable with complete physical readings and no notification data'
-$changedCapacity = $reportedLow.Clone()
-$changedCapacity.MemoryTotal = 16GB
-Assert-That ((Get-QuickOptimizationPressure $changedCapacity $reportedLow).memoryDiagnostics.physicalLevel -eq 'unknown') 'A capacity change between readings should not establish sustained pressure'
-$aboveSustained.MemoryAvailable = 2.5GB + 384MB
-Assert-That ((Get-QuickOptimizationPressure $reportedLow $aboveSustained).memoryDiagnostics.recoveryThresholdBytes -eq $aboveSustained.MemoryAvailable) 'Recovery on this capacity must use the higher sustained threshold'
+$reportedLow.MemoryTotal = [long]15.38GB
+$reportedLow.MemoryAvailable = [long]2.73GB
+$prior = $reportedLow.Clone()
+$prior.MemoryAvailable = [long]2.74GB
+$decision = Get-QuickOptimizationPressure $prior $reportedLow
+Assert-That ($decision.memoryPressure -and !$decision.cpuPressure -and $decision.memoryDiagnostics.physicalReason -eq 'usage-above-half') 'Reported 2.73 GiB of 15.38 GiB must allow memory scheduling without a Windows alert'
+Assert-That ((Get-QuickOptimizationPressure $normalBefore $reportedLow).memoryDiagnostics.physicalLevel -eq 'unknown') 'Capacity changes invalidate the pair'
 
 $commitOnlySample = $normalAfter.Clone()
 $commitOnlySample.CommitCharge = 31.75GB
@@ -85,9 +73,9 @@ $commitOnlySample.CommitCharge = 4GB
 Assert-That ((Get-QuickOptimizationPressure $normalBefore $commitOnlySample).memoryDiagnostics.commitLevel -eq 'High') 'An exhausted commit limit should report High'
 
 $near = $normalBefore.Clone()
-$near.MemoryAvailable = 3GB
+$near.MemoryAvailable = 10GB
 $boundary = Get-QuickOptimizationPressure $near $near
-Assert-That ($boundary.memoryDiagnostics.thresholdBytes -eq 3GB -and $boundary.memoryDiagnostics.recoveryThresholdBytes -eq (3GB + 384MB) -and
+Assert-That ($boundary.memoryDiagnostics.thresholdBytes -eq 10GB -and $boundary.memoryDiagnostics.recoveryThresholdBytes -eq (10GB + 384MB) -and
     $boundary.memoryDiagnostics.physicalLevel -eq 'Normal' -and !$boundary.memoryPressure) 'A reading at the exact trigger threshold should be Normal without other evidence'
 $near.PagesInputPerSecond = 2
 $near.PagesOutputPerSecond = 1
@@ -97,28 +85,30 @@ $near.PagesOutputPerSecond = 0
 $quiet = Get-QuickOptimizationPressure $near $near
 Assert-That ($quiet.memoryDiagnostics.physicalLevel -eq 'Normal' -and $null -ne $quiet.memoryDiagnostics.pagesOutputPerSecond -and
     $quiet.memoryDiagnostics.pagesOutputPerSecond -eq 0) 'Known zero writes differ from an unavailable rate, and reads alone do not elevate the band'
-$near.MemoryAvailable = 3GB - 1
+$near.MemoryAvailable = 10GB - 1
 $near.LowMemory = $null
 $unconfirmed = Get-QuickOptimizationPressure $near $near
-Assert-That (!$unconfirmed.memoryPressure -and $unconfirmed.memoryDiagnostics.physicalLevel -eq 'Warning' -and
-    $null -eq $unconfirmed.memoryDiagnostics.lowMemory) 'Sustained low availability without the notification safely degrades to Warning'
+Assert-That ($unconfirmed.memoryPressure -and $null -eq $unconfirmed.memoryDiagnostics.lowMemory) 'One byte above half usage qualifies without native low notification'
+$near.MemoryAvailable = 10GB + 1
+Assert-That (!(Get-QuickOptimizationPressure $near $near).memoryPressure) 'One byte below half usage must not qualify'
 $near.MemoryAvailable = 0
 $near.LowMemory = $true
 $zero = Get-QuickOptimizationPressure $near $near
 Assert-That ($zero.memoryPressure -and $zero.memorySampleAvailable -and $null -ne $zero.availableMB -and
     $zero.availableMB -eq 0 -and $zero.memoryDiagnostics.availableRatio -eq 0) 'Zero available RAM is a valid physical reading'
 
-foreach ($capacity in @(@{ Total = 8GB; Threshold = 8GB * 0.15; Sustained = 8GB * 0.17 }, @{ Total = 64GB; Threshold = 4GB; Sustained = 2.5GB })) {
+foreach ($capacity in @(8GB, 16GB, 64GB)) {
     $sized = $normalBefore.Clone()
-    $sized.MemoryTotal = $capacity.Total
-    $sized.MemoryAvailable = 6GB
-    $diagnostics = (Get-QuickOptimizationPressure $sized $sized).memoryDiagnostics
-    Assert-That ([math]::Abs($diagnostics.thresholdBytes - $capacity.Threshold) -lt 1) "Expected the 15% / 4 GiB threshold for $($capacity.Total) bytes"
-    Assert-That ([math]::Abs($diagnostics.sustainedThresholdBytes - $capacity.Sustained) -lt 1) "Expected the 17% / 2.5 GiB threshold for $($capacity.Total) bytes"
+    $sized.MemoryTotal = $capacity
+    $sized.MemoryAvailable = $capacity / 2
+    $atHalf = Get-QuickOptimizationPressure $sized $sized
+    Assert-That (!$atHalf.memoryPressure -and $atHalf.memoryDiagnostics.thresholdBytes -eq ($capacity / 2)) 'Half must be excluded at every capacity'
+    $sized.MemoryAvailable--
+    Assert-That ((Get-QuickOptimizationPressure $sized $sized).memoryPressure) 'No absolute GiB cap may block a reading above half'
 }
 
 $recovering = $normalBefore.Clone()
-$recovering.MemoryAvailable = 3GB + 384MB - 1
+$recovering.MemoryAvailable = 10GB + 384MB - 1
 Assert-That (!(Test-QuickMemoryRelief (Get-QuickOptimizationPressure $near $recovering).memoryDiagnostics)) 'Falling just short of the recovery margin must retain the adjustment'
 $recovering.MemoryAvailable++
 Assert-That (Test-QuickMemoryRelief (Get-QuickOptimizationPressure $near $recovering).memoryDiagnostics) 'At the exact recovery margin the valid sample counts toward the relief streak'

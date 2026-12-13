@@ -1,10 +1,7 @@
 Set-StrictMode -Version Latest
 
 $script:memoryPressurePolicy = @{
-    AvailableRatio = 0.15
-    AvailableCap = 4GB
-    SustainedAvailableRatio = 0.17
-    SustainedAvailableCap = 2.5GB
+    UsageThreshold = 0.50
     RecoveryMargin = 384MB
     CommitWarningRatio = 0.90
     CommitWarningHeadroom = 1GB
@@ -508,9 +505,8 @@ function Get-QuickMemoryDiagnostics($Before, $After) {
         $After['MemoryAvailable'] -ge 0 -and $After['MemoryAvailable'] -le $total) { $After['MemoryAvailable'] }
     $previousAvailable = if ($Before['MemoryTotal'] -gt 0 -and $null -ne $Before['MemoryAvailable'] -and
         $Before['MemoryAvailable'] -ge 0 -and $Before['MemoryAvailable'] -le $Before['MemoryTotal']) { $Before['MemoryAvailable'] }
-    $threshold = if ($null -ne $total) { [long][math]::Ceiling([math]::Min($policy.AvailableCap, $total * $policy.AvailableRatio)) }
-    $sustainedThreshold = if ($null -ne $total) { [long][math]::Floor([math]::Min($policy.SustainedAvailableCap, $total * $policy.SustainedAvailableRatio)) }
-    $recoveryThreshold = if ($null -ne $threshold) { [math]::Max($threshold, $sustainedThreshold) + $policy.RecoveryMargin }
+    $threshold = if ($null -ne $total) { $total * (1 - $policy.UsageThreshold) }
+    $recoveryThreshold = if ($null -ne $threshold) { $threshold + $policy.RecoveryMargin }
     $lowMemory = if ($After['LowMemory'] -is [bool]) { $After['LowMemory'] }
     $pagesIn = $After['PagesInputPerSecond']
     $pagesOut = $After['PagesOutputPerSecond']
@@ -520,19 +516,11 @@ function Get-QuickMemoryDiagnostics($Before, $After) {
     if (!$paired) {
         $physicalLevel = 'unknown'
         $physicalReason = 'sample-incomplete'
-    } elseif ($lowMemory -eq $true -and $available -lt $threshold -and $previousAvailable -lt $threshold) {
+    } elseif ($available -lt $threshold) {
         $physicalLevel = 'high'
-        $physicalReason = 'windows-low-and-sustained'
-    } elseif ($available -le $sustainedThreshold -and $previousAvailable -le $sustainedThreshold) {
-        $physicalLevel = 'high'
-        $physicalReason = 'sustained-low-supply'
-    } elseif ($available -lt $threshold -and $previousAvailable -lt $threshold) {
-        $physicalReason = 'sustained-low'
+        $physicalReason = 'usage-above-half'
     } elseif ($lowMemory -eq $true) {
         $physicalReason = 'windows-low'
-    } elseif ($available -lt $threshold -or $previousAvailable -lt $threshold -or
-        $available -le $sustainedThreshold -or $previousAvailable -le $sustainedThreshold) {
-        $physicalReason = 'brief-low'
     } elseif ($available -lt $recoveryThreshold -and $previousAvailable -lt $recoveryThreshold -and
         $pagesIn -gt 0 -and $pagesOut -gt 0) {
         # Page transfers support a warning near the threshold, but can also come from file-backed activity.
@@ -563,7 +551,6 @@ function Get-QuickMemoryDiagnostics($Before, $After) {
         previousAvailableBytes = $previousAvailable
         availableRatio = if ($null -ne $available) { $available / $total } else { $null }
         thresholdBytes = $threshold
-        sustainedThresholdBytes = $sustainedThreshold
         recoveryThresholdBytes = $recoveryThreshold
         lowMemory = $lowMemory
         pagesInputPerSecond = $pagesIn

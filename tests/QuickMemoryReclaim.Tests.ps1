@@ -72,8 +72,8 @@ $processes = @(1..6 | ForEach-Object {
 })
 $fixturePlan = @($processes | ForEach-Object { [pscustomobject]@{ Process = $_; Baseline = $_.PSObject.Copy(); Memory = $true; CpuShare = 0 } })
 $high = New-Load 1536MB $true 512MB
-$relieved = New-Load 4GB $false 320MB 21GB
-$follow = New-Load 3584MB $false 384MB 22GB
+$relieved = New-Load 8GB $false 320MB 21GB
+$follow = New-Load 8704MB $false 384MB 22GB
 
 function Invoke-TestReclaim($Initial, $Loads, $Plan = $fixturePlan, [int[]]$Visible = @(), [int[]]$Audio = @(), [bool]$CacheResult = $true, [switch]$SwitchForeground) {
     [Win11Optimizer.QuickNative]::Windows = [int[]](@(9999) + $Visible)
@@ -107,8 +107,8 @@ $early = Invoke-TestReclaim $high @($high, $relieved, $follow)
 Assert-That ($early.Trims.Count -eq 1 -and $early.Reclaim.trimAttempts -eq 1 -and $early.CacheCalls -eq 0 -and
     !$early.Pressure -and $early.Reclaim.fileCache -eq 'not-needed') 'Relief after a trim must stop subsequent trims and cache flushing'
 Assert-That (($early.Waits -join ',') -eq '250,1200' -and $early.Reclaim.before.availableBytes -eq 1536MB -and
-    $early.Reclaim.after.availableBytes -eq 4GB -and $early.Reclaim.after.commitChargeBytes -eq 21GB -and
-    $early.Reclaim.followUp.availableBytes -eq 3584MB -and $early.Reclaim.followUp.commitChargeBytes -eq 22GB) 'Keep actual before, after and follow-up snapshots'
+    $early.Reclaim.after.availableBytes -eq 8GB -and $early.Reclaim.after.commitChargeBytes -eq 21GB -and
+    $early.Reclaim.followUp.availableBytes -eq 8704MB -and $early.Reclaim.followUp.commitChargeBytes -eq 22GB) 'Keep actual before, after and follow-up snapshots'
 
 $bounded = Invoke-TestReclaim $high ((@($high) * 8) + $follow) -Visible @(1001) -Audio @(1002)
 Assert-That (($bounded.Trims -join ',') -eq '1003,1004,1005' -and $bounded.Reclaim.trimAttempts -eq 3 -and

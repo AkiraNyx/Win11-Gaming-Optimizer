@@ -12,11 +12,8 @@ const startupMessages: Record<QuickOptimizationStartupRestoration["outcome"], st
 const physicalMemoryMessages: Record<QuickMemoryDiagnostics["physicalReason"], string> = {
   available: "本次采样的可用物理内存充足。",
   "sample-incomplete": "物理内存采样不完整，无法判定压力。",
-  "windows-low-and-sustained": "可用物理内存连续低于阈值，且 Windows 报告低内存。",
-  "sustained-low-supply": "两次采样都达到持续低可用内存的调度条件。",
-  "sustained-low": "可用物理内存持续偏低，暂未确认达到调度条件。",
-  "brief-low": "可用物理内存短时偏低，本次未达到调度条件。",
-  "windows-low": "Windows 报告低内存，连续物理内存样本未达到调度条件。",
+  "usage-above-half": "物理内存使用率超过 50%，已达到调度条件。",
+  "windows-low": "Windows 报告低内存，当前使用率未超过 50%。",
   "near-threshold-page-activity": "可用物理内存接近阈值，并观察到页面读写活动。",
 };
 
@@ -153,8 +150,8 @@ export function QuickOptimizationStatus({ state, startupRestoration, onShowLog }
   const memoryMetrics = memory ? [
     ["可用物理内存", `${formatMemoryBytes(memory.availableBytes)} / ${formatMemoryBytes(memory.totalBytes)}（${formatMemoryRatio(memory.availableRatio)}）`],
     ["前次可用物理内存", formatMemoryBytes(memory.previousAvailableBytes)],
-    ["有低内存通知时的阈值", formatMemoryBytes(memory.thresholdBytes)],
-    ["持续低可用内存阈值", formatMemoryBytes(memory.sustainedThresholdBytes)],
+    ["物理内存使用率", formatMemoryRatio(memory.availableRatio === null ? null : 1 - memory.availableRatio)],
+    ["调度条件", `使用率 > 50%（可用量 < ${formatMemoryBytes(memory.thresholdBytes)}）`],
     ["恢复参考阈值", formatMemoryBytes(memory.recoveryThresholdBytes)],
     ["Windows 低内存通知", memory.lowMemory === null ? "未知" : memory.lowMemory ? "已触发" : "未触发"],
     ["页面读入", formatPageRate(memory.pagesInputPerSecond)],

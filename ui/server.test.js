@@ -571,10 +571,10 @@ test("the Windows quick optimization launcher runs without a console and publish
 });
 
 const quickMemoryFixture = {
-  physicalLevel: "high", physicalReason: "windows-low-and-sustained", lowMemory: true,
+  physicalLevel: "high", physicalReason: "usage-above-half", lowMemory: true,
   totalBytes: 16 * 1024 ** 3, availableBytes: 1000 * 1024 ** 2, previousAvailableBytes: 1250 * 1024 ** 2, availableRatio: 1000 / 16384,
-  thresholdBytes: Math.ceil(16 * 1024 ** 3 * 0.15), sustainedThresholdBytes: 2.5 * 1024 ** 3,
-  recoveryThresholdBytes: 2.5 * 1024 ** 3 + 384 * 1024 ** 2,
+  thresholdBytes: 8 * 1024 ** 3,
+  recoveryThresholdBytes: 8 * 1024 ** 3 + 384 * 1024 ** 2,
   pagesInputPerSecond: 0, pagesOutputPerSecond: null,
   commitLevel: "high", commitChargeBytes: 23 * 1024 ** 3, commitLimitBytes: 22 * 1024 ** 3,
   commitHeadroomBytes: -(1024 ** 3), commitUsageRatio: 23 / 22, eligibleProcessCount: 1,
@@ -622,14 +622,14 @@ test("quick optimization reads only the published result and rejects invalid, mi
   fs.writeFileSync(reportPath, JSON.stringify(measured));
   assert.deepEqual(await readReport(), measured);
   const sustained = { ...result, memoryDiagnostics: {
-    ...quickMemoryFixture, physicalReason: "sustained-low-supply", lowMemory: false,
+    ...quickMemoryFixture, physicalReason: "usage-above-half", lowMemory: false,
   } };
   fs.writeFileSync(reportPath, JSON.stringify(sustained));
   assert.deepEqual(await readReport(), sustained);
   for (const altered of [
     { physicalLevel: "normal", physicalReason: "available" },
     { availableRatio: 1.01 }, { lowMemory: 0 }, { pagesInputPerSecond: -1 },
-    { pagesOutputPerSecond: undefined }, { eligibleProcessCount: 13 }, { sustainedThresholdBytes: -1 },
+    { pagesOutputPerSecond: undefined }, { eligibleProcessCount: 13 }, { thresholdBytes: -1 },
   ]) {
     fs.writeFileSync(reportPath, JSON.stringify({ ...result, memoryDiagnostics: { ...quickMemoryFixture, ...altered } }));
     await assert.rejects(readReport(), /invalid result/);
@@ -783,7 +783,7 @@ test("quick restoration keeps its result and log through another operation and a
         assert.equal(status.running, false);
         assert.deepEqual(status.result.restoration, restoration);
         assert.ok(status.log.includes("[ERR] Test restoration diagnostic"));
-        assert.ok(status.log.some(line => line.includes("Physical memory high (windows-low-and-sustained)")));
+        assert.ok(status.log.some(line => line.includes("Physical memory high (usage-above-half)")));
         assert.ok(status.log.some(line => line.includes("page input 0 pages/s, page output unknown")));
         assert.ok(status.log.some(line => line.includes("Working-set trims 1/2: Test process (PID 123). System file cache: flushed.")));
         assert.ok(status.log.some(line => line.includes("Available RAM drop at follow-up: 250.0 MiB")));

@@ -892,8 +892,8 @@ const QUICK_OPTIMIZE_MESSAGES = new Map([
 const MEMORY_PRESSURE_LEVELS = ["normal", "warning", "high", "unknown"];
 const PHYSICAL_PRESSURE_REASONS = {
   normal: ["available"],
-  warning: ["sustained-low", "brief-low", "windows-low", "near-threshold-page-activity"],
-  high: ["windows-low-and-sustained", "sustained-low-supply"],
+  warning: ["windows-low", "near-threshold-page-activity"],
+  high: ["usage-above-half"],
   unknown: ["sample-incomplete"],
 };
 
@@ -908,7 +908,7 @@ function isQuickMemoryDiagnostics(memory, memoryPressure, coverage) {
     && MEMORY_PRESSURE_LEVELS.includes(memory.commitLevel)
     && [
       memory.totalBytes, memory.availableBytes, memory.previousAvailableBytes, memory.availableRatio,
-      memory.thresholdBytes, memory.sustainedThresholdBytes, memory.recoveryThresholdBytes,
+      memory.thresholdBytes, memory.recoveryThresholdBytes,
       memory.pagesInputPerSecond, memory.pagesOutputPerSecond, memory.commitChargeBytes, memory.commitLimitBytes, memory.commitUsageRatio,
       memory.fileCacheResidentBytes, memory.standbyBytes, memory.nonpagedBytes,
     ].every(isNullableQuickMetric)
@@ -942,7 +942,7 @@ function describeQuickMemoryDiagnostics(memory) {
   const size = formatQuickMemoryMiB;
   const ratio = (value) => value === null ? "unknown" : `${(value * 100).toFixed(1)}%`;
   return [
-    `Physical memory ${memory.physicalLevel} (${memory.physicalReason}). Available ${size(memory.previousAvailableBytes)} → ${size(memory.availableBytes)} of ${size(memory.totalBytes)} (${ratio(memory.availableRatio)}), Windows notification threshold ${size(memory.thresholdBytes)}, sustained threshold ${size(memory.sustainedThresholdBytes)}, recovery ${size(memory.recoveryThresholdBytes)}.`,
+    `Physical memory ${memory.physicalLevel} (${memory.physicalReason}). Available ${size(memory.previousAvailableBytes)} → ${size(memory.availableBytes)} of ${size(memory.totalBytes)} (${ratio(memory.availableRatio)}), usage > 50% when available below ${size(memory.thresholdBytes)}, recovery ${size(memory.recoveryThresholdBytes)}.`,
     `Windows low memory ${memory.lowMemory ?? "unknown"}, page input ${memory.pagesInputPerSecond ?? "unknown"} pages/s, page output ${memory.pagesOutputPerSecond ?? "unknown"} pages/s, eligible processes ${memory.eligibleProcessCount ?? "unknown"}.`,
     `Commit ${memory.commitLevel}. Charge ${size(memory.commitChargeBytes)} / ${size(memory.commitLimitBytes)} (${ratio(memory.commitUsageRatio)}), headroom ${size(memory.commitHeadroomBytes)}.`,
     `Resident file cache ${size(memory.fileCacheResidentBytes)}, standby ${size(memory.standbyBytes)}, nonpaged pool ${size(memory.nonpagedBytes)}.`,
