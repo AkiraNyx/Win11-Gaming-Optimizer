@@ -9,7 +9,7 @@ function Assert-That([bool]$Condition, [string]$Message) {
 $root = Split-Path $PSScriptRoot -Parent
 Import-Module (Join-Path $root 'scripts\modules\QuickOptimization.psm1') -Force
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts\quick-optimize.ps1'), [ref]$null, [ref]$null)
-$constants = @('$reclaimLimit', '$idleCpuShare', '$reclaimSettleMs', '$reclaimFollowUpMs')
+$constants = @('$reclaimLimit', '$idleCpuShare', '$idleTransferLimit', '$reclaimSettleMs', '$reclaimFollowUpMs')
 $functions = @('Get-QuickActiveProtection', 'Get-QuickReclaimSnapshot', 'Invoke-QuickMemoryReclaim')
 $fixtureCode = @($ast.EndBlock.Statements | Where-Object {
     ($_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in $constants) -or
@@ -56,7 +56,10 @@ function New-Load($Available, $LowMemory, $FileCache, $CommitCharge = 20GB) {
 
 function Get-QuickOptimizationLoad($Query) { $script:samples.Dequeue() }
 function Get-QuickOptimizationSnapshot($SessionId, $UserSid) { $processes }
-function Get-QuickOptimizationActiveAudioProcessIds { $script:audioOwners }
+function Get-QuickOptimizationActiveAudioProcessIds {
+    if ($SwitchForeground) { [Win11Optimizer.QuickNative]::Windows = [int[]]@(8888) }
+    $script:audioOwners
+}
 function Test-QuickReleaseRequested { $false }
 function Start-Sleep([int]$Milliseconds) { $script:waits.Add($Milliseconds) }
 function Write-QuickDiagnostic([string]$Message) { $script:diagnostics.Add($Message) }
@@ -64,15 +67,15 @@ function Write-QuickDiagnostic([string]$Message) { $script:diagnostics.Add($Mess
 $processes = @(1..6 | ForEach-Object {
     [pscustomobject]@{
         Id = 1000 + $_; ParentId = 0; Name = "Fixture$_"; ImagePath = "D:\Fixture$_\Idle.exe"
-        Protection = $null; SessionId = 1; WorkingSet = 1024MB - (64MB * $_); Cpu = 0; CreatedAt = $_
+        Protection = $null; SessionId = 1; WorkingSet = 1024MB - (64MB * $_); Cpu = 0; CreatedAt = $_; TransferBytes = 10MB
     }
 })
-$fixturePlan = @($processes | ForEach-Object { [pscustomobject]@{ Process = $_; Memory = $true; CpuShare = 0 } })
+$fixturePlan = @($processes | ForEach-Object { [pscustomobject]@{ Process = $_; Baseline = $_.PSObject.Copy(); Memory = $true; CpuShare = 0 } })
 $high = New-Load 1536MB $true 512MB
 $relieved = New-Load 4GB $false 320MB 21GB
 $follow = New-Load 3584MB $false 384MB 22GB
 
-function Invoke-TestReclaim($Initial, $Loads, $Plan = $fixturePlan, [int[]]$Visible = @(), [int[]]$Audio = @(), [bool]$CacheResult = $true) {
+function Invoke-TestReclaim($Initial, $Loads, $Plan = $fixturePlan, [int[]]$Visible = @(), [int[]]$Audio = @(), [bool]$CacheResult = $true, [switch]$SwitchForeground) {
     [Win11Optimizer.QuickNative]::Windows = [int[]](@(9999) + $Visible)
     [Win11Optimizer.QuickNative]::TrimmedPids.Clear()
     [Win11Optimizer.QuickNative]::CacheCalls = 0
@@ -128,5 +131,16 @@ Assert-That ($cacheRelieved.CacheCalls -eq 0 -and $cacheRelieved.Reclaim.fileCac
 $cacheFailed = Invoke-TestReclaim $high @($high, $high, $follow) -Plan @() -CacheResult $false
 Assert-That ($cacheFailed.CacheCalls -eq 1 -and $cacheFailed.Reclaim.fileCache -eq 'failed' -and
     $null -ne $cacheFailed.Reclaim.after -and $null -ne $cacheFailed.Reclaim.followUp) 'A reported cache failure must remain distinct from successful actions'
+
+$switched = Invoke-TestReclaim $high @() -SwitchForeground
+Assert-That ($switched.Trims.Count -eq 0 -and $switched.CacheCalls -eq 0) 'A foreground change must stop active reclamation'
+$fixturePlan[0].Baseline.TransferBytes = 9MB
+$fixturePlan[1].Baseline.TransferBytes = $null
+$fixturePlan[2].Baseline.WorkingSet = 200MB
+$fixturePlan[3].CpuShare = 0.2
+$fixturePlan[4].Process = $processes[4].PSObject.Copy()
+$processes[4].TransferBytes += 2MB
+$idleOnly = Invoke-TestReclaim $high @($high, $relieved, $follow)
+Assert-That (($idleOnly.Trims -join ',') -eq '1006') 'Skip missing I/O, new growth, active CPU, and reads or writes during either check'
 
 Write-Output 'Quick memory reclaim orchestration tests passed'

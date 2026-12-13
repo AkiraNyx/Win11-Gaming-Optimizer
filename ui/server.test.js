@@ -9,7 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { PassThrough } = require("node:stream");
 const test = require("node:test");
-const { createPerformanceMonitor } = require("./performance-monitor");
+const { createPerformanceMonitor, createPoolTrend } = require("./performance-monitor");
 
 const POWERSHELL_TEST_TIMEOUT_MS = 15_000;
 
@@ -451,6 +451,25 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
   const startedAt = Date.now();
   await assert.rejects(app.runPowerShell("Start-Sleep -Seconds 30", 100), /timed out/);
   assert.ok(Date.now() - startedAt < 10_000);
+});
+
+test("nonpaged trend requires sustained growth across complete minutes and resets after gaps", () => {
+  const trace = (read) => {
+    const trend = createPoolTrend();
+    for (let second = 0; second < 600; second++) {
+      assert.equal(trend(second * 1000, read(Math.floor(second / 60))).warning, undefined);
+    }
+    return trend;
+  };
+  const rising = trace(minute => 1000 + minute * 16);
+  assert.deepEqual(rising(600000, 1160), { minutes: 10, rises: 9, deltaMB: 144, warning: true });
+  assert.equal(rising(601000, 1000).warning, false);
+  assert.equal(rising(630000, 1500).minutes, 0);
+  assert.equal(rising(631000, null), null);
+  assert.equal(rising(632000, 1500).minutes, 0);
+  assert.equal(trace(minute => minute === 9 ? 1800 : 1000)(600000, 1800).warning, false);
+  assert.equal(trace(minute => 3000 + minute * 20)(600000, 3200).warning, false);
+  assert.equal(trace(minute => 500 + minute * 10)(600000, 600).warning, false);
 });
 
 test("manual performance refresh waits for the automatic sample and resumes after a fresh result", async (context) => {

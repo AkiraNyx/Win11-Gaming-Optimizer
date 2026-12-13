@@ -162,7 +162,15 @@ namespace Win11Optimizer {
             return result;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoCounters {
+            public ulong Reads, Writes, Other, ReadBytes, WriteBytes, OtherBytes;
+        }
+        [DllImport("kernel32.dll")]
+        private static extern bool GetProcessIoCounters(SafeProcessHandle process, out IoCounters counters);
+
         public sealed class ProcessSample {
+            public ulong? TransferBytes;
             public int Id, ParentId;
             public long SessionId = -1;
             public string Name, ImagePath, Protection;
@@ -217,6 +225,8 @@ namespace Win11Optimizer {
                 if (!K32GetProcessMemoryInfo(process, ref memory, memory.Size) || WaitForSingleObject(process, 0) != WaitTimeout) return;
                 row.ImagePath = imagePath;
                 row.WorkingSet = memory.WorkingSet.ToUInt64();
+                IoCounters io;
+                if (GetProcessIoCounters(process, out io)) row.TransferBytes = io.ReadBytes + io.WriteBytes;
                 row.Cpu = (kernel.Ticks + user.Ticks) / (double)TimeSpan.TicksPerSecond;
                 row.Protection = null;
             }
@@ -771,7 +781,7 @@ function Get-QuickOptimizationPlan {
         $cpu = $Pressure.cpuPressure -and $cpuShare -ge 0.35
         $memory = $Pressure.memoryPressure -and $item.WorkingSet -ge 256MB
         if ($cpu -or $memory) {
-            $entries.Add([pscustomobject]@{ Process = $item; Cpu = $cpu; Memory = $memory; CpuShare = $cpuShare })
+            $entries.Add([pscustomobject]@{ Process = $item; Baseline = $baseline; Cpu = $cpu; Memory = $memory; CpuShare = $cpuShare })
         }
     }
     return [pscustomobject]@{

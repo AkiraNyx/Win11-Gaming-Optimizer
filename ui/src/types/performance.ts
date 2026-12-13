@@ -96,6 +96,9 @@ export interface PerformanceSnapshot {
     pagefileUsagePercent: number | null;
     pagesPerSecond: number | null;
     nonpagedPoolMB: number | null;
+    pagedPoolMB: number | null;
+    modifiedMB: number | null;
+    nonpagedTrend?: { minutes: number; deltaMB?: number; rises?: number; warning?: boolean };
   };
   gpu: {
     name: string;

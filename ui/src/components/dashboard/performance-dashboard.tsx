@@ -99,6 +99,11 @@ export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason
   const available = snapshot?.memory.availableMB;
   const commit = snapshot?.commit.usagePercent;
   const gpu = snapshot?.gpu;
+  const paging = snapshot?.paging;
+  const trend = paging?.nonpagedTrend;
+  const trendText = trend?.deltaMB != null
+    ? `近 10 分钟均值变化 ${trend.deltaMB > 0 ? '+' : ''}${trend.deltaMB} MiB`
+    : trend ? `趋势采样 ${trend.minutes}/10 分钟` : "趋势数据待采样";
   const processes = snapshot?.topProcesses ?? [];
   const sampleTime = snapshot && new Date(snapshot.timestamp);
 
@@ -138,8 +143,20 @@ export function PerformanceDashboard({ mutationsDisabled, mutationDisabledReason
         <MetricCard icon={Cpu} label="CPU" value={formatPercent(snapshot?.cpu.usagePercent)} detail={snapshot ? `${snapshot.cpu.logicalProcessors} 个逻辑处理器` : "逻辑处理器数量待采样"} />
         <MetricCard icon={MemoryStick} label="可用内存" value={formatMemory(available)} detail={`总计 ${formatMemory(snapshot?.memory.totalMB)}`} warning={typeof available === "number" && available < 4096 ? "低于 4 GB" : undefined} />
         <MetricCard icon={Gauge} label="提交量" value={formatPercent(commit)} detail={`${formatMemory(snapshot?.commit.usedMB)} / ${formatMemory(snapshot?.commit.limitMB)}`} warning={typeof commit === "number" && commit >= 70 ? "达到 70%" : undefined} />
-        <MetricCard icon={HardDrive} label="非分页池" value={formatMemory(snapshot?.paging.nonpagedPoolMB)} detail={`页面文件 ${formatPercent(snapshot?.paging.pagefileUsagePercent)} · ${snapshot?.paging.pagesPerSecond ?? "—"} 页/秒`} />
+        <MetricCard icon={HardDrive} label="非分页池" value={formatMemory(paging?.nonpagedPoolMB)} detail={trendText} warning={trend?.warning ? "非分页池持续增长" : undefined} />
       </div>
+
+      <dl className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-muted-foreground">
+        <div className="flex gap-2"><dt>已修改页面</dt><dd>{formatMemory(paging?.modifiedMB)}</dd></div>
+        <div className="flex gap-2"><dt>分页池</dt><dd>{formatMemory(paging?.pagedPoolMB)}</dd></div>
+        <div className="flex gap-2"><dt>页面文件</dt><dd>{formatPercent(paging?.pagefileUsagePercent)}</dd></div>
+        <div className="flex gap-2"><dt>页面传输</dt><dd>{paging?.pagesPerSecond ?? "—"} 页/秒</dd></div>
+      </dl>
+      {trend?.warning && !error && (
+        <Alert variant="warning" role="status">
+          非分页池持续增长，最近 10 分钟内有 {trend.rises} 个相邻分钟的均值上升。若负载结束后仍持续增长，建议用 PoolMon 排查驱动占用。
+        </Alert>
+      )}
 
       <div className="optimizer-dashboard-columns">
         <div className="optimizer-dashboard-side">

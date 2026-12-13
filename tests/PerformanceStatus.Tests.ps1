@@ -18,10 +18,11 @@ $snapshots = & $module {
             CommitUsedBytes = 20GB
             CommitLimitBytes = 40GB
             NonpagedBytes = 128MB
+            PagedBytes = 320MB
         }
     }
     function Get-PerformanceCounters {
-        return [PSCustomObject]@{ CpuPercent = 25; PagefilePercent = $null; PagesPerSecond = 227.5 }
+        return [PSCustomObject]@{ CpuPercent = 25; PagefilePercent = $null; PagesPerSecond = 227.5; ModifiedBytes = 48MB }
     }
     function Get-Process {
         return @(
@@ -54,6 +55,8 @@ Assert-Equal $snapshot.commit.usagePercent 50 "Commit percentage must use the sy
 Assert-Equal $snapshot.paging.pagefileUsagePercent $null "Unavailable counters must remain null"
 Assert-Equal $snapshot.paging.pagesPerSecond 227.5 "Page rates must not be limited to 100"
 Assert-Equal $snapshot.paging.nonpagedPoolMB 128 "Nonpaged pool must be reported in MB"
+Assert-Equal $snapshot.paging.pagedPoolMB 320 "Paged pool must use KernelPaged"
+Assert-Equal $snapshot.paging.modifiedMB 48 "Modified pages must use their own byte counter"
 Assert-Equal $snapshot.topProcesses[0].name "game" "Top processes must be ordered by working set"
 Assert-Equal $snapshot.topProcesses.Count 2 "Top process sampling must preserve the available process list"
 Assert-Equal $snapshot.topProcesses[1].privateMB $null "Unavailable process memory must remain null"

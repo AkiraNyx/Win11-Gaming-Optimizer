@@ -26,7 +26,7 @@ const performanceSample = {
   cpu: { usagePercent: 36, logicalProcessors: 18 },
   memory: { availableMB: 3600, totalMB: 15900, usedMB: 12300, usagePercent: 77.4 },
   commit: { usedMB: 19200, limitMB: 41200, usagePercent: 46.6 },
-  paging: { pagefileUsagePercent: 0.6, pagesPerSecond: 305, nonpagedPoolMB: 1126 },
+  paging: { pagefileUsagePercent: 0.6, pagesPerSecond: 305, nonpagedPoolMB: 1126, pagedPoolMB: 480, modifiedMB: 72, nonpagedTrend: { minutes: 2 } },
   gpu: { name: 'NVIDIA GeForce RTX 5060 Laptop GPU', memoryUsedMB: 1500, memoryTotalMB: 8151, usagePercent: 7, temperatureC: 49, powerW: 14.8 },
   topProcesses: [
     { id: 701, name: 'Editor', workingSetMB: 1434, privateMB: 1126 },
@@ -58,6 +58,9 @@ async function runDashboardChecks(page, performanceTraffic) {
   const firstCategory = optimization.getByRole('button', { name: 'Windows 更新', exact: true });
   const refresh = dashboard.getByRole('button', { name: '刷新', exact: true });
   await dashboard.getByRole('table', { name: '高占用进程', exact: true }).waitFor();
+  await dashboard.getByText('72 MB', { exact: true }).waitFor();
+  await dashboard.getByText('480 MB', { exact: true }).waitFor();
+  await dashboard.getByText('趋势采样 2/10 分钟', { exact: true }).waitFor();
   assert.equal(await overview.getAttribute('aria-current'), 'page');
   assert.equal(await optimization.getByRole('button').count(), 14);
   await overview.focus();
@@ -126,6 +129,7 @@ async function runDashboardChecks(page, performanceTraffic) {
   const afterManual = page.waitForResponse(response => new URL(response.url()).pathname === '/api/performance');
   performanceTraffic.releaseManual();
   await dashboard.locator('time[datetime="2026-12-03T10:15:40.000Z"]').waitFor();
+  await dashboard.getByText(/非分页池持续增长，最近 10 分钟/).waitFor();
   await afterManual;
   assert.equal(await refresh.getAttribute('aria-busy'), 'false');
   assert.equal(await refresh.evaluate(node => node === document.activeElement), true);
@@ -496,7 +500,8 @@ async function assertExit(page, label) {
           performanceTraffic.manualRequests++;
           await new Promise(resolve => { performanceTraffic.releaseManual = resolve; });
           performanceTraffic.releaseManual = null;
-          currentPerformance = { ...performanceSample, timestamp: '2026-12-03T10:15:40.000Z' };
+          currentPerformance = { ...performanceSample, timestamp: '2026-12-03T10:15:40.000Z',
+            paging: { ...performanceSample.paging, nonpagedTrend: { minutes: 10, deltaMB: 180, rises: 9, warning: true } } };
           data = currentPerformance;
           break;
         case '/api/snapshot': data = { success: true }; break;

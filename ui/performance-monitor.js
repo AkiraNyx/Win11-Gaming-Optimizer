@@ -2,6 +2,38 @@
 
 const MAX_SAMPLE_BYTES = 128 * 1024;
 
+function createPoolTrend() {
+  const minutes = [];
+  let start, last, sum, count;
+  return (time, value) => {
+    if (!Number.isFinite(time) || !Number.isFinite(value) || value < 0) {
+      last = undefined;
+      return null;
+    }
+    if (last === undefined || time < last || time - last > 15_000) {
+      minutes.length = 0;
+      start = time;
+      sum = count = 0;
+    }
+    if (time === last) return null;
+    last = time;
+    if (time - start >= 60_000) {
+      minutes.push(sum / count);
+      if (minutes.length > 10) minutes.shift();
+      start += 60_000;
+      sum = count = 0;
+    }
+    sum += value;
+    count++;
+    if (minutes.length < 10) return { minutes: minutes.length };
+    const deltaMB = minutes[9] - minutes[0];
+    const rises = minutes.filter((average, i) => i > 0 && average > minutes[i - 1]).length;
+    const threshold = Math.max(128, minutes[0] * 0.1);
+    const warning = rises >= 8 && deltaMB >= threshold && value - minutes[0] >= threshold;
+    return { minutes: 10, deltaMB: Math.round(deltaMB), rises, warning };
+  };
+}
+
 function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000, timeoutMs = 10_000 } = {}) {
   let worker = null;
   let active = null;
@@ -12,6 +44,7 @@ function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000,
   let closed = false;
   let stopping = null;
   let closePromise = null;
+  const poolTrend = createPoolTrend();
 
   function stop(child) {
     stopping = stopWorker(child).catch(() => {}).finally(() => { stopping = null; });
@@ -67,6 +100,8 @@ function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000,
         if (typeof result?.timestamp !== "string" || !result.cpu || !result.memory || !result.commit || !result.paging
           || !Array.isArray(result.topProcesses)) throw new Error("Invalid performance monitor response");
         buffer = Buffer.alloc(0);
+        const trend = poolTrend(Date.parse(result.timestamp), result.paging.nonpagedPoolMB);
+        if (trend) result.paging.nonpagedTrend = trend;
         finish(null, result);
       } catch (error) {
         fail(error);
@@ -158,4 +193,4 @@ function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000,
   };
 }
 
-module.exports = { createPerformanceMonitor };
+module.exports = { createPerformanceMonitor, createPoolTrend };

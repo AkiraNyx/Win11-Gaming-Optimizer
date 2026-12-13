@@ -64,7 +64,7 @@ namespace Win11Optimizer {
         private static extern uint PdhCloseQuery(IntPtr query);
 
         public sealed class MemorySample {
-            public double TotalBytes, AvailableBytes, CommitUsedBytes, CommitLimitBytes, NonpagedBytes;
+            public double TotalBytes, AvailableBytes, CommitUsedBytes, CommitLimitBytes, PagedBytes, NonpagedBytes;
         }
 
         public static MemorySample ReadMemory() {
@@ -78,6 +78,7 @@ namespace Win11Optimizer {
                 AvailableBytes = sample.PhysicalAvailable.ToUInt64() * pageSize,
                 CommitUsedBytes = sample.CommitTotal.ToUInt64() * pageSize,
                 CommitLimitBytes = sample.CommitLimit.ToUInt64() * pageSize,
+                PagedBytes = sample.KernelPaged.ToUInt64() * pageSize,
                 NonpagedBytes = sample.KernelNonpaged.ToUInt64() * pageSize
             };
         }
@@ -86,13 +87,13 @@ namespace Win11Optimizer {
             public double? CpuPercent, PagefilePercent, PagesPerSecond;
             public double? CommitUsedBytes, CommitLimitBytes;
             public double? PagesInputPerSecond, PagesOutputPerSecond;
-            public double? FileCacheResidentBytes, StandbyBytes, NonpagedBytes;
+            public double? FileCacheResidentBytes, StandbyBytes, NonpagedBytes, ModifiedBytes;
             public bool? LowMemory;
         }
 
         public sealed class CounterQuery : IDisposable {
             private IntPtr query, lowMemoryNotification;
-            private readonly IntPtr cpu, pagefile, pages, pagesInput, pagesOutput;
+            private readonly IntPtr cpu, pagefile, pages, pagesInput, pagesOutput, modified;
             private readonly IntPtr fileCacheResident, standbyReserve, standbyNormal, standbyCore;
             private readonly bool singleGroup = GetActiveProcessorGroupCount() == 1;
             private readonly bool memoryPressure;
@@ -115,6 +116,7 @@ namespace Win11Optimizer {
                             standbyNormal = AddCounter(@"\Memory\Standby Cache Normal Priority Bytes");
                             standbyCore = AddCounter(@"\Memory\Standby Cache Core Bytes");
                         } else {
+                            modified = AddCounter(@"\Memory\Modified Page List Bytes");
                             pagefile = AddCounter(@"\Paging File(_Total)\% Usage");
                             pages = AddCounter(@"\Memory\Pages/sec");
                             PdhCollectQueryData(query);
@@ -187,6 +189,7 @@ namespace Win11Optimizer {
                         result.PagesOutputPerSecond = ReadCounter(pagesOutput);
                     } else {
                         result.PagefilePercent = ReadCounter(pagefile);
+                        result.ModifiedBytes = ReadCounter(modified);
                         result.PagesPerSecond = ReadCounter(pages);
                     }
                 }
@@ -353,6 +356,8 @@ function Get-PerformanceSnapshot {
         paging = [ordered]@{
             pagefileUsagePercent = $counters.PagefilePercent
             pagesPerSecond = $counters.PagesPerSecond
+            modifiedMB = if ($null -ne $counters.ModifiedBytes) { [math]::Round($counters.ModifiedBytes / 1MB, 1) } else { $null }
+            pagedPoolMB = [math]::Round($memory.PagedBytes / 1MB, 1)
             nonpagedPoolMB = [math]::Round($memory.NonpagedBytes / 1MB, 1)
         }
         gpu = Get-NvidiaPerformance -Refresh:$RefreshGpu

@@ -11,6 +11,7 @@ Set-StrictMode -Version Latest
 $durationSeconds = 45
 $reclaimLimit = 3
 $idleCpuShare = 0.05
+$idleTransferLimit = 1MB
 $reclaimSettleMs = 250
 $reclaimFollowUpMs = 1200
 $startup = [Diagnostics.Stopwatch]::StartNew()
@@ -186,7 +187,13 @@ function Invoke-QuickMemoryReclaim($Plan, $InitialLoad, $InitialPressure, [Actio
     $pressure = $InitialPressure
     $sampleAge = [Diagnostics.Stopwatch]::StartNew()
 
-    foreach ($entry in ($Plan | Where-Object { $_.Memory -and $_.CpuShare -ge 0 -and $_.CpuShare -le $idleCpuShare } |
+    $initialForeground = [Win11Optimizer.QuickNative]::ForegroundWindowOwner()
+    foreach ($entry in ($Plan | Where-Object {
+        $_.Memory -and $_.CpuShare -ge 0 -and $_.CpuShare -le $idleCpuShare -and
+        $_.Baseline.WorkingSet -ge 256MB -and $null -ne $_.Baseline.TransferBytes -and
+        $null -ne $_.Process.TransferBytes -and $_.Process.TransferBytes -ge $_.Baseline.TransferBytes -and
+        ($_.Process.TransferBytes - $_.Baseline.TransferBytes) -lt $idleTransferLimit
+    } |
         Sort-Object -Property { $_.Process.WorkingSet } -Descending)) {
         if (!$pressure.memoryPressure -or $reclaim.trimAttempts -ge $reclaimLimit -or
             (Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) { break }
@@ -197,10 +204,15 @@ function Invoke-QuickMemoryReclaim($Plan, $InitialLoad, $InitialPressure, [Actio
         $elapsed = $sampleAge.Elapsed.TotalSeconds
         $current = $fresh | Where-Object Id -eq $process.Id | Select-Object -First 1
         if (!$current -or $current.CreatedAt -ne $process.CreatedAt -or $current.WorkingSet -lt 256MB -or
+            $null -eq $current.TransferBytes -or $current.TransferBytes -lt $process.TransferBytes -or
+            ($current.TransferBytes - $process.TransferBytes) -ge $idleTransferLimit -or
             $current.Cpu -lt $process.Cpu -or ($current.Cpu - $process.Cpu) -gt ($idleCpuShare * $elapsed)) { continue }
         $foreground = [Win11Optimizer.QuickNative]::ForegroundWindowOwner()
         $windows = [Win11Optimizer.QuickNative]::VisibleWindowOwners()
-        if ($null -eq $windows -or $foreground -eq 0) { throw 'Active windows could not be verified before working-set trim' }
+        if ($null -eq $windows -or $foreground -eq 0 -or $foreground -ne $initialForeground) {
+            $initialForeground = 0
+            break
+        }
         $activity = Get-QuickActiveProtection $fresh $windows $audio
         if ($activity.ContainsKey($process.Id)) { continue }
 
@@ -208,7 +220,10 @@ function Invoke-QuickMemoryReclaim($Plan, $InitialLoad, $InitialPressure, [Actio
         $pressure = Get-QuickOptimizationPressure $load $latest
         $load = $latest
         if (!$pressure.memoryPressure) { break }
-        if ([Win11Optimizer.QuickNative]::ForegroundWindowOwner() -ne $foreground) { continue }
+        if ([Win11Optimizer.QuickNative]::ForegroundWindowOwner() -ne $foreground) {
+            $initialForeground = 0
+            break
+        }
         $reclaim.trimAttempts++
         if ([Win11Optimizer.QuickNative]::TryTrimWorkingSet($process.Id, $process.CreatedAt, $userSid, $foreground, $BeforeMutation)) {
             $reclaim.trimmed += [ordered]@{ pid = $process.Id; name = $process.Name }
@@ -221,13 +236,14 @@ function Invoke-QuickMemoryReclaim($Plan, $InitialLoad, $InitialPressure, [Actio
     }
 
     if ($pressure.memorySampleAvailable -and !$pressure.memoryPressure) { $reclaim.fileCache = 'not-needed' }
-    if ($pressure.memoryPressure -and (Test-QuickFileCachePressure $InitialPressure.memoryDiagnostics) -and
+    if ($initialForeground -gt 0 -and $pressure.memoryPressure -and (Test-QuickFileCachePressure $InitialPressure.memoryDiagnostics) -and
         !(Test-QuickReleaseRequested) -and $startup.Elapsed.TotalSeconds -lt 15) {
         $latest = Get-QuickOptimizationLoad $memoryQuery
         $pressure = Get-QuickOptimizationPressure $load $latest
         $load = $latest
         if ($pressure.memorySampleAvailable -and !$pressure.memoryPressure) { $reclaim.fileCache = 'not-needed' }
-        if ((Test-QuickFileCachePressure $pressure.memoryDiagnostics) -and [Win11Optimizer.QuickNative]::ForegroundWindowOwner() -gt 0) {
+        if ((Test-QuickFileCachePressure $pressure.memoryDiagnostics) -and
+            [Win11Optimizer.QuickNative]::ForegroundWindowOwner() -eq $initialForeground) {
             $reclaim.fileCache = 'failed'
             try {
                 if ([Win11Optimizer.QuickNative]::TryFlushSystemFileCache($BeforeMutation)) { $reclaim.fileCache = 'flushed' }
@@ -368,6 +384,7 @@ try {
     }
     if (Test-QuickReleaseRequested) { return }
 
+    $initialWindows = [Win11Optimizer.QuickNative]::VisibleWindowOwners()
     $beforeProcesses = @(Get-QuickOptimizationSnapshot -SessionId $session -UserSid $userSid)
     $beforeLoad = Get-QuickOptimizationLoad
     $sample = [Diagnostics.Stopwatch]::StartNew()
@@ -399,12 +416,12 @@ try {
         Import-Module -Name (Join-Path $PSScriptRoot 'modules\QuickOptimizationAudio.psm1') -Force
         $audioOwners = Get-QuickOptimizationActiveAudioProcessIds
         $owners = [Win11Optimizer.QuickNative]::VisibleWindowOwners()
-        if ($null -eq $owners) { return }
+        if ($null -eq $owners -or $null -eq $initialWindows) { return }
     } catch {
         Write-QuickDiagnostic $_.Exception.Message
         return
     }
-    $planResult = Get-QuickOptimizationPlan $beforeProcesses $afterProcesses $pressure $sample.Elapsed.TotalSeconds (Get-QuickActiveProtection $afterProcesses $owners $audioOwners)
+    $planResult = Get-QuickOptimizationPlan $beforeProcesses $afterProcesses $pressure $sample.Elapsed.TotalSeconds (Get-QuickActiveProtection $afterProcesses ($initialWindows + $owners) $audioOwners)
     $result.coverage = $planResult.Coverage
     if (!$underPressure) { return }
 
