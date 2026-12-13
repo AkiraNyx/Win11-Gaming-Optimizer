@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Glass } from "@arinox/react";
-import { Copy, Download, Gamepad2, Minus, Moon, RotateCcw, Square, Sun, Undo2, Upload, X } from "lucide-react";
+import { Copy, Download, Gamepad2, Loader2, Minus, Moon, RotateCcw, Square, Sun, Undo2, Upload, X, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTheme } from "@/components/theme-provider";
@@ -10,6 +10,8 @@ import { cn } from "@/lib/utils";
 
 interface HeaderProps {
   onExport: () => void; onImport: () => void; onReset: () => void; onRestore: () => void; onUninstall: () => void;
+  onQuickOptimize: () => void;
+  quickOptimizeBusy: boolean;
   configActionsDisabled?: boolean; disabled?: boolean; disabledReason?: string;
   mutationDisabled?: boolean; mutationDisabledReason?: string;
   uninstallDisabled?: boolean; uninstallDisabledReason?: string;
@@ -20,7 +22,7 @@ function DisabledAction({ reason, label, children }: { reason?: string; label: s
     <span tabIndex={0} className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`${label}不可用：${reason}`}>{children}</span>
   </TooltipTrigger><TooltipContent>{reason}</TooltipContent></Tooltip>;
 }
-export function Header({ onExport, onImport, onReset, onRestore, onUninstall, configActionsDisabled, disabled = false, disabledReason, mutationDisabled = false, mutationDisabledReason, uninstallDisabled = false, uninstallDisabledReason }: HeaderProps) {
+export function Header({ onExport, onImport, onReset, onRestore, onUninstall, onQuickOptimize, quickOptimizeBusy, configActionsDisabled, disabled = false, disabledReason, mutationDisabled = false, mutationDisabledReason, uninstallDisabled = false, uninstallDisabledReason }: HeaderProps) {
   const electronWindow = typeof window === "undefined" ? undefined : window.win11Optimizer;
   const [maximized, setMaximized] = useState(false);
   const { theme, toggleTheme, themeError } = useTheme();
@@ -52,6 +54,12 @@ export function Header({ onExport, onImport, onReset, onRestore, onUninstall, co
         <Button variant="ghost" size="sm" onClick={onReset} disabled={disabled || configActionsDisabled} aria-label="重置为平衡预设"><RotateCcw className="size-3.5" />重置预设</Button>
       </div>
       <div className="optimizer-recovery-actions">
+        <DisabledAction reason={mutationDisabled ? mutationDisabledReason : undefined} label="一键优化">
+          <Button size="sm" onClick={onQuickOptimize} disabled={mutationDisabled} aria-disabled={mutationDisabled || quickOptimizeBusy} aria-busy={quickOptimizeBusy}>
+            {quickOptimizeBusy ? <Loader2 className="size-3.5 motion-safe:animate-spin" aria-hidden="true" /> : <Zap className="size-3.5" aria-hidden="true" />}
+            一键优化
+          </Button>
+        </DisabledAction>
         <DisabledAction reason={restoreReason} label="恢复设置"><Button variant="outline" size="sm" onClick={onRestore} disabled={!!restoreReason}><RotateCcw className="size-3.5" />恢复设置</Button></DisabledAction>
         <DisabledAction reason={undoReason} label="撤销全部优化"><Button variant="ghost" size="sm" className="text-destructive" onClick={onUninstall} disabled={!!undoReason}><Undo2 className="size-3.5" />撤销全部优化</Button></DisabledAction>
       </div>

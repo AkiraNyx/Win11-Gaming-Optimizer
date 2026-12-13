@@ -46,7 +46,13 @@ function Resolve-BackupChildPath {
 function Get-IdentitySid {
     param([Parameter(Mandatory = $true)]$IdentityReference)
 
-    try { return $IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
+    try {
+        if ($IdentityReference -is [string]) {
+            if ($IdentityReference -match '^S-\d-(?:\d+-)*\d+$') { return $IdentityReference }
+            $IdentityReference = [Security.Principal.NTAccount]::new($IdentityReference)
+        }
+        return $IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+    }
     catch { return [string]$IdentityReference }
 }
 
@@ -66,10 +72,6 @@ function Assert-TrustedBackupStorage {
 
     $backupAcl = Get-Acl -LiteralPath $backupDirectory -ErrorAction Stop
     $trustedSids = @("S-1-5-18", "S-1-5-32-544")
-    if ($trustedSids -notcontains (Get-IdentitySid -IdentityReference $backupAcl.Owner)) {
-        throw "Backup storage is not owned by a trusted system principal: $backupDirectory"
-    }
-
     $parentDirectory = [IO.Directory]::GetParent($backupDirectory)
     if ($null -eq $parentDirectory) { throw "Backup storage has no parent directory: $backupDirectory" }
     $writeRights = [int][System.Security.AccessControl.FileSystemRights]::Write -bor
@@ -80,6 +82,15 @@ function Assert-TrustedBackupStorage {
 
     foreach ($directory in @($backupDirectory, $parentDirectory.FullName)) {
         $acl = if ($directory -eq $backupDirectory) { $backupAcl } else { Get-Acl -LiteralPath $directory -ErrorAction Stop }
+        if ($trustedSids -notcontains (Get-IdentitySid -IdentityReference $acl.Owner)) {
+            # An effective OWNER RIGHTS ACE replaces the owner's implicit permission to rewrite the ACL.
+            $ownerRead = @($acl.Access | Where-Object {
+                [string]$_.AccessControlType -eq "Allow" -and (Get-IdentitySid -IdentityReference $_.IdentityReference) -eq "S-1-3-4" -and
+                ([int]$_.PropagationFlags -band [int][Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0 -and
+                [int]$_.FileSystemRights -eq [int][Security.AccessControl.FileSystemRights]::ReadPermissions
+            })
+            if ($ownerRead.Count -eq 0) { throw "Backup storage is not owned by a trusted system principal: $directory" }
+        }
         foreach ($rule in @($acl.Access)) {
             if ([string]$rule.AccessControlType -ne "Allow") { continue }
             $sid = Get-IdentitySid -IdentityReference $rule.IdentityReference
@@ -515,7 +526,22 @@ function Read-OptimizationBackupManifest {
     if ((Split-Path -Leaf $backupDirectory) -ne $manifest.BackupId) {
         throw "Backup directory does not match the manifest backup ID"
     }
+    $status = $manifest.PSObject.Properties["Status"]
+    if ($null -ne $status -and [string]$status.Value -ne "Completed") {
+        throw "The backup was not completed ($($status.Value)): $manifestPath"
+    }
+    if (@($manifest.Errors | Where-Object { $_ }).Count -gt 0) { throw "The backup recorded capture errors: $manifestPath" }
     return [PSCustomObject]@{ Directory = $backupDirectory; Path = $manifestPath; Manifest = $manifest }
+}
+
+function Get-BackupRestoreFile {
+    param($Backup, [string]$RelativePath)
+
+    $file = Resolve-BackupChildPath -BackupDirectory $Backup.Directory -RelativePath $RelativePath
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop) -or (Get-Item -LiteralPath $file -ErrorAction Stop).Length -eq 0) {
+        throw "Missing or empty backup artifact: $RelativePath"
+    }
+    return $file
 }
 
 function Restore-OptimizationBackup {
@@ -529,57 +555,83 @@ function Restore-OptimizationBackup {
 
     Assert-TrustedBackupStorage -BackupPath $BackupPath | Out-Null
     $backup = Read-OptimizationBackupManifest -BackupPath $BackupPath
+    $registryInputs = @()
+    $registrySnapshots = @()
+    $services = @()
+    $savedGuid = $null
+    $powerFile = $null
+    if (-not $SkipRegistry) {
+        $registryInputs = @(foreach ($entry in $backup.Manifest.RegistryExports) {
+            if ([string]::IsNullOrWhiteSpace([string]$entry.RegistryPath)) { throw "Backup registry export has no registry path" }
+            [PSCustomObject]@{ Entry = $entry; File = (Get-BackupRestoreFile -Backup $backup -RelativePath $entry.File) }
+        })
+        $registrySnapshots = @($backup.Manifest.RegistryValueSnapshots | Where-Object { $_ })
+        foreach ($snapshot in $registrySnapshots) {
+            if (-not $snapshot.Metadata.Path -or -not $snapshot.Metadata.Name) { throw "Backup registry value snapshot has no target" }
+        }
+    }
+    if (-not $SkipServices -and $backup.Manifest.ServicesSnapshot) {
+        $servicePath = Get-BackupRestoreFile -Backup $backup -RelativePath $backup.Manifest.ServicesSnapshot
+        $serviceSnapshot = Get-Content -LiteralPath $servicePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $services = @($serviceSnapshot)
+        $serviceNames = @{}
+        foreach ($service in $services) {
+            $name = [string]$service.Name
+            if ([string]::IsNullOrWhiteSpace($name) -or $serviceNames.ContainsKey($name)) { throw "Backup service snapshot has a missing or duplicate service name" }
+            $serviceNames[$name] = $true
+            $null = Get-ServiceStartupConfiguration -Service $service
+        }
+        if ($services.Count -eq 0) { throw "Backup service snapshot contains no services" }
+    }
+    if (-not $SkipPower -and $backup.Manifest.PowerScheme) {
+        $powerFile = Get-BackupRestoreFile -Backup $backup -RelativePath $backup.Manifest.PowerScheme.File
+        $savedGuid = ([guid]([string]$backup.Manifest.PowerScheme.ActiveGuid)).ToString()
+        if ($savedGuid -eq ([guid]::Empty).ToString()) { throw "Backup has no valid active power scheme" }
+    }
+    if ($registryInputs.Count + $registrySnapshots.Count + $services.Count -eq 0 -and -not $savedGuid) {
+        throw "Backup contains no verified restorable artifacts"
+    }
+    if ([string]$backup.Manifest.Status -eq "Completed" -and
+        ((-not $SkipRegistry -and $registryInputs.Count + $registrySnapshots.Count -eq 0) -or
+         (-not $SkipServices -and $services.Count -eq 0) -or (-not $SkipPower -and -not $savedGuid))) {
+        throw "Completed backup is missing a required restore section"
+    }
+
     $errors = [System.Collections.ArrayList]::new()
     $restored = 0
 
-    if (-not $SkipRegistry) {
-        foreach ($entry in @($backup.Manifest.RegistryExports)) {
-            try {
-                $file = Resolve-BackupChildPath -BackupDirectory $backup.Directory -RelativePath ([string]$entry.File)
-                if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing registry export: $($entry.File)" }
-                Invoke-CheckedNativeCommand -FilePath "reg.exe" -ArgumentList @("import", $file) | Out-Null
-                if ($entry.PSObject.Properties.Name -contains "ValueInventory") {
-                    Remove-RegistryValuesNotInInventory -RegistryPath ([string]$entry.RegistryPath) -ValueInventory $entry.ValueInventory
-                }
-                $restored++
-            } catch {
-                $errors.Add($_.Exception.Message) | Out-Null
-            }
-        }
-        if ($backup.Manifest.PSObject.Properties.Name -contains "RegistryValueSnapshots") {
-            foreach ($snapshot in @($backup.Manifest.RegistryValueSnapshots)) {
-                try {
-                    Restore-RegistryChangeRecord -Change $snapshot
-                    $restored++
-                } catch {
-                    $errors.Add("Registry value snapshot restore failed for $($snapshot.Metadata.Path)\$($snapshot.Metadata.Name): $($_.Exception.Message)") | Out-Null
-                }
-            }
-        }
-    }
-
-    if (-not $SkipServices -and $backup.Manifest.ServicesSnapshot) {
+    foreach ($registryInput in $registryInputs) {
+        $entry = $registryInput.Entry
         try {
-            $servicePath = Resolve-BackupChildPath -BackupDirectory $backup.Directory -RelativePath ([string]$backup.Manifest.ServicesSnapshot)
-            $services = Get-Content -LiteralPath $servicePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-            foreach ($service in $services) {
-                try {
-                    Restore-ServiceStartupSnapshot -Service $service
-                    $restored++
-                } catch {
-                    $errors.Add("Service $($service.Name): $($_.Exception.Message)") | Out-Null
-                }
+            Invoke-CheckedNativeCommand -FilePath "reg.exe" -ArgumentList @("import", $registryInput.File) | Out-Null
+            if ($entry.PSObject.Properties.Name -contains "ValueInventory") {
+                Remove-RegistryValuesNotInInventory -RegistryPath ([string]$entry.RegistryPath) -ValueInventory $entry.ValueInventory
             }
+            $restored++
         } catch {
-            $errors.Add("Service snapshot restore failed: $($_.Exception.Message)") | Out-Null
+            $errors.Add($_.Exception.Message) | Out-Null
+        }
+    }
+    foreach ($snapshot in $registrySnapshots) {
+        try {
+            Restore-RegistryChangeRecord -Change $snapshot
+            $restored++
+        } catch {
+            $errors.Add("Registry value snapshot restore failed for $($snapshot.Metadata.Path)\$($snapshot.Metadata.Name): $($_.Exception.Message)") | Out-Null
         }
     }
 
-    if (-not $SkipPower -and $backup.Manifest.PowerScheme) {
+    foreach ($service in $services) {
         try {
-            $powerFile = Resolve-BackupChildPath -BackupDirectory $backup.Directory -RelativePath ([string]$backup.Manifest.PowerScheme.File)
-            if (-not (Test-Path -LiteralPath $powerFile -PathType Leaf)) { throw "Missing power scheme export" }
-            $savedGuid = ([guid]([string]$backup.Manifest.PowerScheme.ActiveGuid)).ToString()
+            Restore-ServiceStartupSnapshot -Service $service
+            $restored++
+        } catch {
+            $errors.Add("Service $($service.Name): $($_.Exception.Message)") | Out-Null
+        }
+    }
+
+    if ($savedGuid) {
+        try {
             $schemeList = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/list")
             $schemeText = (@($schemeList.Output) | ForEach-Object { $_.ToString() }) -join "`n"
             if ($schemeText -notmatch "(?i)\b$([regex]::Escape($savedGuid))\b") {

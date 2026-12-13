@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, useRef } from "react";
+import { Alert } from "@/components/ui/alert";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter, DialogClose } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Upload } from "lucide-react";
@@ -122,8 +123,8 @@ export function ImportDialog({ open, onOpenChange, onImport, onReturnFocus }: Im
               <Upload className="size-4" />选择 JSON 文件
             </Button>
           )}
-          {reading ? <p role="status" className="text-xs text-muted-foreground">正在读取配置文件…</p> : null}
-          {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+          {reading ? <Alert role="status">正在读取配置文件…</Alert> : null}
+          {error && <Alert variant="destructive">{error}</Alert>}
         </div>
         <DialogFooter>
           <DialogClose asChild><Button variant="outline">取消</Button></DialogClose>

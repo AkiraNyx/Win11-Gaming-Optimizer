@@ -9,7 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import type { OptimizationItem, TransitionWarning } from "@/types/optimization";
 
@@ -66,10 +66,8 @@ export function ConfirmToggleDialog({
           <dd className="font-medium">{targetLabel}</dd>
         </dl>
 
-        <Alert className={warning.severity === "high" ? "border-destructive/30 bg-destructive/10" : "border-amber-500/30 bg-amber-500/10"}>
-          <AlertDescription className={warning.severity === "high" ? "text-destructive" : "text-amber-700 dark:text-amber-400"}>
-            {warning.message}
-          </AlertDescription>
+        <Alert variant={warning.severity === "high" ? "destructive" : "warning"}>
+          {warning.message}
         </Alert>
 
         <DialogFooter>

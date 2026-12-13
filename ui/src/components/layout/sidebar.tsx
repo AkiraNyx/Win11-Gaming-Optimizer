@@ -7,9 +7,9 @@ import { categories } from "@/lib/categories";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { HardwareInfo } from "@/types/hardware";
-import { Download, Zap, ArrowUpDown, Settings, Battery, HardDrive, Cpu, Gauge, Monitor, Wifi, Palette, Shield, Lock, MemoryStick, Terminal, ChevronDown } from "lucide-react";
+import { Activity, Download, Zap, ArrowUpDown, Settings, Battery, HardDrive, Cpu, Gauge, Monitor, Wifi, Palette, Shield, Lock, MemoryStick, Terminal, ChevronDown } from "lucide-react";
 
-const iconMap: Record<string, React.ComponentType<{ className?: string }>> = { Download, Zap, ArrowUpDown, Settings, Battery, HardDrive, Cpu, Gauge, Monitor, Wifi, Palette, Shield, Lock, MemoryStick };
+const iconMap: Record<string, React.ComponentType<{ className?: string }>> = { Activity, Download, Zap, ArrowUpDown, Settings, Battery, HardDrive, Cpu, Gauge, Monitor, Wifi, Palette, Shield, Lock, MemoryStick };
 interface SidebarProps {
   activeCategory: string; onSelect: (id: string) => void; onShowLog: () => void;
   changeCounts: Record<string, number>; hardware: HardwareInfo; logOpen?: boolean; disabled?: boolean;
@@ -21,19 +21,27 @@ export function Sidebar({ activeCategory, onSelect, onShowLog, changeCounts, har
   const cpu = hardware.cpuName && hardware.cpuName !== "Unknown" ? hardware.cpuName : "未知 CPU";
   const gpu = hardware.gpuName && hardware.gpuName !== "Unknown" ? hardware.gpuName : "未知 GPU";
   return <aside className="optimizer-sidebar">
-    <div className="optimizer-sidebar-heading"><span className="optimizer-eyebrow">优化分类</span><span className="font-mono text-xs text-muted-foreground">14</span></div>
-    <nav aria-label="优化分类" className="optimizer-navigation thin-scroll">
-      {categories.map(cat => {
-        const Icon = iconMap[cat.icon] || Settings;
-        const active = activeCategory === cat.id;
-        const count = changeCounts[cat.id] ?? 0;
-        return <button key={cat.id} type="button" onClick={() => onSelect(cat.id)} disabled={disabled} aria-current={active ? "page" : undefined}
-          className={cn("optimizer-nav-item", active && "is-active")}>
-          <Icon className="size-4 shrink-0" /><span>{cat.name}</span>
-          {count > 0 && <Badge variant="outline" className="optimizer-nav-count" aria-label={`${cat.name}有 ${count} 项待修改`}>{count}</Badge>}
-        </button>;
-      })}
+    <nav aria-label="工作台" className="optimizer-workbench">
+      <button type="button" onClick={() => onSelect("dashboard")} disabled={disabled} aria-current={activeCategory === "dashboard" ? "page" : undefined}
+        className={cn("optimizer-nav-item optimizer-nav-overview", activeCategory === "dashboard" && "is-active")}>
+        <Activity className="size-4 shrink-0" aria-hidden="true" /><span>实时总览</span>
+      </button>
     </nav>
+    <div className="optimizer-sidebar-group">
+      <h2 id="optimizer-system-navigation" className="optimizer-sidebar-heading">系统优化</h2>
+      <nav aria-labelledby="optimizer-system-navigation" className="optimizer-navigation thin-scroll">
+        {categories.map(cat => {
+          const Icon = iconMap[cat.icon] || Settings;
+          const active = activeCategory === cat.id;
+          const count = changeCounts[cat.id] ?? 0;
+          return <button key={cat.id} type="button" onClick={() => onSelect(cat.id)} disabled={disabled} aria-current={active ? "page" : undefined}
+            className={cn("optimizer-nav-item", active && "is-active")}>
+            <Icon className="size-4 shrink-0" aria-hidden="true" /><span>{cat.name}</span>
+            {count > 0 && <Badge variant="outline" className="optimizer-nav-count" aria-label={`${cat.name}有 ${count} 项待修改`}>{count}</Badge>}
+          </button>;
+        })}
+      </nav>
+    </div>
     <details className="optimizer-hardware" open={detailsOpen}>
       <summary className="optimizer-eyebrow cursor-pointer" aria-expanded={expanded} onClick={event => {
         event.preventDefault();

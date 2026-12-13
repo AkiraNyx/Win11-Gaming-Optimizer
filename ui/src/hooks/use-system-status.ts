@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { apiFetch } from "@/lib/api";
-import type { ItemStatus, SystemStatus } from "@/types/system-status";
+import type { SystemStatus } from "@/types/system-status";
 
 export type { ItemStatus, SystemStatus } from "@/types/system-status";
 
@@ -53,12 +53,4 @@ export function useSystemStatus(): UseSystemStatusResult {
   }, [fetchStatus]);
 
   return { status, loading, error, refresh: fetchStatus };
-}
-
-export function getItemSystemStatus(
-  status: SystemStatus,
-  categoryId: string,
-  itemId: string,
-): ItemStatus | null {
-  return status[categoryId]?.[itemId] ?? null;
 }

@@ -5,11 +5,9 @@ import type { HardwareInfo } from "@/types/hardware";
 import type {
   CommandItemConfig,
   ConfigPresetLevel,
-  DiagnosticItemConfig,
   OptimizationItem,
   OptimizationItemConfig,
   PresetConfig,
-  ServiceAction,
   TargetItemConfig,
   TargetValue,
   TransitionWarning,
@@ -151,10 +149,6 @@ export function isCommandItemConfig(value: OptimizationItemConfig | undefined): 
   return !!value && hasOwn(value, "execute");
 }
 
-export function isDiagnosticItemConfig(value: OptimizationItemConfig | undefined): value is DiagnosticItemConfig {
-  return !!value && hasOwn(value, "diagnostic");
-}
-
 function optionIncludes(item: OptimizationItem, value: TargetValue): boolean {
   return isOptimizationTargetAllowed(item, value);
 }
@@ -233,18 +227,6 @@ export function setCommandExecution(
   return next;
 }
 
-export function getServiceItemAction(
-  config: PresetConfig,
-  categoryId: string,
-  itemId: string,
-): ServiceAction | undefined {
-  if (categoryId !== "serviceOptimization") return undefined;
-  const target = getItemTarget(config, categoryId, itemId);
-  return typeof target === "string" && ["automaticDelayed", "automatic", "manual", "disabled"].includes(target)
-    ? target as ServiceAction
-    : undefined;
-}
-
 export function compareCurrentToTarget(currentValue: TargetValue, target: TargetValue): boolean {
   return Object.is(currentValue, target);
 }
@@ -302,12 +284,11 @@ function statusTarget(
 ): TargetValue | undefined {
   const path = `categories.${categoryId}.items.${item.id}`;
   const status = systemStatus?.[categoryId]?.[item.id];
-  if (
-    !status?.available
-    || status.applicable === false
-    || status.stateConsistent === false
-    || status.currentValue === null
-  ) {
+  if (status?.applicable === false) {
+    // V2 requires a target even when the optimizer skips the item on this machine.
+    return getItemTarget(canonicalPresets.conservative, categoryId, item.id);
+  }
+  if (!status?.available || status.stateConsistent === false || status.currentValue === null) {
     errors.push(`${path} requires an available live system status`);
     return undefined;
   }

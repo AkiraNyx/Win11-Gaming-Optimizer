@@ -96,6 +96,15 @@ function Test-AllowedRegistryRestoreTarget {
     return $false
 }
 
+function ConvertTo-SignedRegistryDword {
+    param($Value)
+
+    $integer = [long]$Value
+    if ($integer -lt [int]::MinValue -or $integer -gt [uint32]::MaxValue) { throw "Registry DWORD value is out of range" }
+    if ($integer -gt [int]::MaxValue) { $integer -= 4294967296L }
+    return [int]$integer
+}
+
 function Set-RegistryValue {
     [CmdletBinding()]
     param(
@@ -106,6 +115,7 @@ function Set-RegistryValue {
         [string]$Description = ""
     )
 
+    if ($Type -eq "DWord") { $Value = ConvertTo-SignedRegistryDword -Value $Value }
     $original = Get-RegistryValueState -Path $Path -Name $Name
     $metadata = [PSCustomObject]@{
         Path = $Path
@@ -190,15 +200,17 @@ function Restore-RegistryChangeRecord {
     }
 
     if ([bool]$Change.OriginalExists) {
-        if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
         $type = [string]$Change.Metadata.OriginalType
         if (@("DWord","QWord","String","ExpandString","MultiString","Binary") -notcontains $type) {
             throw "Unsupported original registry type: $type"
         }
-        New-ItemProperty -Path $path -Name $name -Value $Change.OriginalValue -PropertyType $type -Force -ErrorAction Stop | Out-Null
+        $originalValue = $Change.OriginalValue
+        if ($type -eq "DWord") { $originalValue = ConvertTo-SignedRegistryDword -Value $originalValue }
+        if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -Path $path -Name $name -Value $originalValue -PropertyType $type -Force -ErrorAction Stop | Out-Null
         $restoredState = Get-RegistryValueState -Path $path -Name $name
         if (-not $restoredState.ValueExists -or $restoredState.Type -ne $type -or
-            (ConvertTo-Json $restoredState.Value -Compress) -ne (ConvertTo-Json $Change.OriginalValue -Compress)) {
+            (ConvertTo-Json $restoredState.Value -Compress) -ne (ConvertTo-Json $originalValue -Compress)) {
             throw "Registry value verification failed after restore: $path\$name"
         }
     } else {

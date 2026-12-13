@@ -104,7 +104,7 @@ $restoreSource = Get-Content -LiteralPath (Join-Path $repositoryRoot "scripts\re
 $uninstallSource = Get-Content -LiteralPath (Join-Path $repositoryRoot "scripts\uninstall.ps1") -Raw
 Assert-Match $changeTrackingSource 'Get-CimInstance Win32_PageFileSetting -ErrorAction Stop' "Page file restore must fail when page file inventory cannot be read"
 Assert-Match $storageSource 'Get-PagefileSettingSnapshot' "Page file optimization must use the strict snapshot helper"
-Assert-Match $restoreSource 'Ignoring invalid change manifest' "Automatic restore discovery must isolate invalid change manifests"
+Assert-Match $restoreSource 'Automatic restore stopped before making changes' "Automatic restore discovery must stop on an invalid change manifest"
 Assert-Match $restoreSource ([regex]::Escape('changes_\d{8}_\d{6}')) "Automatic restore discovery must ignore stray change filenames"
 Assert-Match $uninstallSource ([regex]::Escape('changes_\d{8}_\d{6}')) "Uninstall discovery must ignore stray change filenames"
 Import-Module -Name (Join-Path $utilsPath "ChangeTracking.psm1") -Force
@@ -607,6 +607,69 @@ try {
     Assert-Equal $nativeResult.Success $true "Successful native commands that write to stderr must not become terminating PowerShell errors"
     Assert-Equal $nativeResult.ExitCode 0 "The native command exit code must remain authoritative"
 
+    $catalogRoot = Join-Path $testRoot "restore_catalog"
+    [void][IO.Directory]::CreateDirectory($catalogRoot)
+    $earlierCatalogFile = Join-Path $catalogRoot "changes_20260101_010101.json"
+    $latestCatalogFile = Join-Path $catalogRoot "changes_20260102_010101.json"
+    $earlierCatalogEntry = New-TestManifest -Operations @((New-TestRecord -Id "earlier" -Sequence 1 -Kind "PowerSchemeCreated" -Status "Applied"))
+    $earlierCatalogEntry.CreatedAt = "2026-01-01T01:01:01Z"
+    Write-TestManifest -Path $earlierCatalogFile -Manifest $earlierCatalogEntry
+    $discoveryFunction = [scriptblock]::Create($restoreSource).Ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-LatestChangeManifestPath"
+    }, $true)
+    . ([scriptblock]::Create($discoveryFunction.Extent.Text))
+    $outputDirectory = $catalogRoot
+    [IO.File]::WriteAllText((Join-Path $catalogRoot "changes_unofficial.json"), "invalid")
+    Assert-Equal (Get-LatestChangeManifestPath) $earlierCatalogFile "Names outside the optimizer journal pattern are unrelated to replay order"
+    [IO.File]::WriteAllText($latestCatalogFile, "invalid")
+    $discoveryError = try { Get-LatestChangeManifestPath } catch { $_.Exception.Message }
+    Assert-Match $discoveryError 'Automatic restore stopped.*changes_20260102_010101\.json' "Corrupt newest journal must block automatic rollback of an older valid session"
+    $latestCatalogEntry = New-TestManifest -Operations @(
+        (New-TestRecord -Id "latest" -Sequence 1 -Kind "PowerSchemeCreated" -Status "Applied"),
+        (New-TestRecord -Id "duplicate" -Sequence 1 -Kind "PowerSchemeCreated" -Status "Applied")
+    )
+    Write-TestManifest -Path $latestCatalogFile -Manifest $latestCatalogEntry
+    $discoveryError = try { Get-LatestChangeManifestPath } catch { $_.Exception.Message }
+    Assert-Match $discoveryError 'sequence 1 is duplicated' "Automatic discovery must reject malformed records before picking any session"
+    Assert-Equal (Get-OptimizationManifestRestoreState -Manifest (Read-OptimizationChangeManifest -Path $earlierCatalogFile)).State "Restorable" "An explicit source can validate independently of a separate malformed session"
+
+    $serviceModule = Get-Module Service
+    & $serviceModule {
+        $state = @{ Mode = "Disabled"; Status = "StartPending"; Calls = [System.Collections.ArrayList]::new(); FailStart = $false }
+        function Get-SafeService { [PSCustomObject]@{ Name = "SysMain"; Status = $state.Status; DisplayName = "fixture" } }
+        function Get-Service { [CmdletBinding()] param([string]$Name) Get-SafeService }
+        function Get-ServiceStartupMode { param($Service) $state.Mode }
+        function Add-ServiceChangeRecord { throw "Unrestorable service baseline was journaled" }
+        function Set-ServiceStartupMode {
+            param([string]$ServiceName, [string]$StartupType)
+            [void]$state.Calls.Add($StartupType)
+            $state.Mode = $StartupType
+        }
+        function Start-Service {
+            [CmdletBinding()] param([string]$Name)
+            [void]$state.Calls.Add("Start")
+            if ($state.Mode -eq "Disabled" -or $state.FailStart) { throw "Fixture start failed" }
+            $state.Status = "Running"
+        }
+        $apply = Set-ServiceStartup -ServiceName "SysMain" -StartupType "Manual"
+        if ($apply.Success -or $state.Calls.Count -gt 0) { throw "A transitional service cannot be written or journaled" }
+        $change = [PSCustomObject]@{ Target = "SysMain"; OriginalValue = "Disabled"; Metadata = [PSCustomObject]@{ OriginalState = "Running" } }
+        $state.Status = "Stopped"
+        $state.FailStart = $true
+        $startError = try { Restore-ServiceChangeRecord -Change $change } catch { $_.Exception.Message }
+        if ($startError -ne "Fixture start failed" -or $state.Mode -ne "Disabled" -or ($state.Calls -join ',') -ne "Manual,Start,Disabled") { throw "A failed start must leave the startup mode disabled and retryable" }
+        $state.Calls.Clear()
+        $state.FailStart = $false
+        Restore-ServiceChangeRecord -Change $change
+        if ($state.Status -ne "Running" -or $state.Mode -ne "Disabled" -or ($state.Calls -join ',') -ne "Manual,Start,Disabled") { throw "Restoring disabled-but-running must start before the final disable" }
+        $state.Calls.Clear()
+        $change.OriginalValue = "Manual"
+        $change.Metadata.OriginalState = "StartPending"
+        Restore-ServiceChangeRecord -Change $change -WarningAction SilentlyContinue
+        if ($state.Status -ne "Running" -or $state.Mode -ne "Manual" -or ($state.Calls -join ',') -ne "Manual") { throw "A legacy transient-state record should recover its startup setting without changing the running service" }
+    }
+
     $backupDirectory = Join-Path $testRoot "backup_service_array"
     [IO.Directory]::CreateDirectory($backupDirectory) | Out-Null
     $backupManifest = [PSCustomObject][ordered]@{
@@ -630,6 +693,28 @@ try {
     )
     $serviceCalls = [System.Collections.ArrayList]::new()
     $backupModule = Get-Module Backup
+    $backupValidationErrors = & $backupModule {
+        param($BackupPath, $Manifest)
+        function Assert-TrustedBackupStorage { return $true }
+        function Invoke-CheckedNativeCommand { throw "Backup reached a native mutation before validation" }
+        function Set-Service { throw "Backup reached a service mutation before validation" }
+        foreach ($status in @("Creating", "Failed", "Completed")) {
+            $Manifest | Add-Member -NotePropertyName Status -NotePropertyValue $status -Force
+            $Manifest.ServicesSnapshot = if ($status -eq "Completed") { "missing_services.json" } else { "services_snapshot.json" }
+            [IO.File]::WriteAllText((Join-Path $BackupPath "backup_manifest.json"), ($Manifest | ConvertTo-Json -Depth 8))
+            try { Restore-OptimizationBackup -BackupPath $BackupPath -SkipRegistry -SkipPower } catch { $_.Exception.Message }
+        }
+        $Manifest.PSObject.Properties.Remove("Status")
+        $Manifest.ServicesSnapshot = $null
+        [IO.File]::WriteAllText((Join-Path $BackupPath "backup_manifest.json"), ($Manifest | ConvertTo-Json -Depth 8))
+        try { Restore-OptimizationBackup -BackupPath $BackupPath } catch { $_.Exception.Message }
+    } $backupDirectory $backupManifest
+    Assert-Match $backupValidationErrors[0] 'not completed \(Creating\)' "A partially written backup manifest must block recovery"
+    Assert-Match $backupValidationErrors[1] 'not completed \(Failed\)' "A backup whose capture failed must block recovery"
+    Assert-Match $backupValidationErrors[2] 'Missing or empty backup artifact' "Modern backups must preflight referenced files"
+    Assert-Match $backupValidationErrors[3] 'no verified restorable artifacts' "Legacy manifests require actual recovery evidence"
+    $backupManifest.ServicesSnapshot = "services_snapshot.json"
+    Write-TestManifest -Path (Join-Path $backupDirectory "backup_manifest.json") -Manifest $backupManifest
     $backupResult = & $backupModule {
         param($BackupPath, $Calls)
         function Set-Service {

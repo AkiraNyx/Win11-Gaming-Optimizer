@@ -1,11 +1,14 @@
 ﻿'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Loader2, Play, RefreshCw, X } from "lucide-react";
+import { Loader2, Play, RefreshCw, X } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { AnimatedCollapse, AnimatedSwitch } from "@/components/ui/animated-region";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { ClientOnly } from "@/components/client-only";
+import { PerformanceDashboard } from "@/components/dashboard/performance-dashboard";
+import { QuickOptimizationStatus } from "@/components/dashboard/quick-optimization-status";
 import { Footer } from "@/components/layout/footer";
 import { Header } from "@/components/layout/header";
 import { Sidebar } from "@/components/layout/sidebar";
@@ -25,6 +28,7 @@ import { apiFetch } from "@/lib/api";
 import { categories } from "@/lib/categories";
 import { countCategoryChanges, countChanges, exportToJSON, generatePresetConfig } from "@/lib/presets";
 import type { ConfigPresetLevel, PresetLevel } from "@/types/optimization";
+import type { QuickOptimizationRestoration, QuickOptimizationRestoreStatus, QuickOptimizationResult, QuickOptimizationState } from "@/types/performance";
 import type { RestoreAvailabilityState, RuntimeCapabilities, RuntimeInitializationState } from "@/types/runtime";
 
 const PRESET_LABELS: Record<Exclude<ConfigPresetLevel, "custom">, string> = {
@@ -58,12 +62,20 @@ export default function Home() {
     configurationReady,
   } = useOptimizationConfig(systemStatus);
   const hardware = useHardwareDetect();
-  const [activeCategory, setActiveCategory] = useState(categories[0].id);
+  const [activeCategory, setActiveCategory] = useState("dashboard");
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [optimizeOpen, setOptimizeOpen] = useState(false);
+  const [quickOptimization, setQuickOptimization] = useState<QuickOptimizationState>(null);
+  const quickOptimizeInFlight = useRef(false);
+  const quickResult = typeof quickOptimization === "object" ? quickOptimization : null;
+  const activeQuickOperationId = quickResult && quickResult.outcome !== "request-error"
+    && quickResult.restorationPending && !quickResult.restoration ? quickResult.operationId : undefined;
+  const quickOptimizePending = quickOptimization === "pending" || (!!activeQuickOperationId && quickResult?.outcome === "failed");
+  const quickOptimizeBusy = quickOptimizePending || !!activeQuickOperationId;
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [runtimeLogOpen, setRuntimeLogOpen] = useState(false);
+  const [runtimeLogOperationId, setRuntimeLogOperationId] = useState<string>();
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [discardConfigOpen, setDiscardConfigOpen] = useState(false);
   const [pendingPreset, setPendingPreset] = useState<Exclude<ConfigPresetLevel, "custom"> | null>(null);
@@ -89,12 +101,14 @@ export default function Home() {
   const runtimePollIdRef = useRef(0);
   const restoreRequestIdRef = useRef(0);
   const pendingFocusRef = useRef<HTMLElement | null>(null);
-  const refreshRuntimeCapabilities = useCallback(async (): Promise<RuntimeInitializationState | "request-error"> => {
+  const refreshRuntimeCapabilities = useCallback(async (retry = false): Promise<RuntimeInitializationState | "request-error"> => {
     const requestId = ++runtimeRequestIdRef.current;
     setRuntimeLoading(true);
     setRuntimeError(false);
     try {
-      const response = await apiFetch("/api/runtime");
+      const response = retry
+        ? await apiFetch("/api/runtime/retry", { method: "POST" })
+        : await apiFetch("/api/runtime");
       if (!response.ok) throw new Error("Runtime API unavailable");
       const capabilities = await response.json() as RuntimeCapabilities;
       if (!(["initializing", "ready", "error"] as const).includes(capabilities.state)) throw new Error("Invalid runtime response");
@@ -111,14 +125,14 @@ export default function Home() {
       return "request-error";
     }
   }, []);
-  const pollRuntimeCapabilities = useCallback(async () => {
+  const pollRuntimeCapabilities = useCallback(async (retry = false) => {
     const pollId = ++runtimePollIdRef.current;
-    let state = await refreshRuntimeCapabilities();
+    let state = await refreshRuntimeCapabilities(retry);
     while (state === "initializing" && pollId === runtimePollIdRef.current) {
       await new Promise((resolve) => setTimeout(resolve, 400));
+      if (pollId !== runtimePollIdRef.current) break;
       state = await refreshRuntimeCapabilities();
     }
-    return state === "ready";
   }, [refreshRuntimeCapabilities]);
   const refreshRestoreAvailability = useCallback(async (): Promise<RestoreAvailabilityState> => {
     const requestId = ++restoreRequestIdRef.current;
@@ -126,9 +140,9 @@ export default function Home() {
     try {
       const response = await apiFetch("/api/restore/availability");
       if (!response.ok) throw new Error("Restore availability API unavailable");
-      const data = await response.json() as { available?: boolean };
+      const data = await response.json() as { available?: boolean; invalidCount?: number };
       if (typeof data.available !== "boolean") throw new Error("Invalid restore availability response");
-      const nextState = data.available ? "available" : "empty";
+      const nextState = data.available ? "available" : (data.invalidCount ?? 0) > 0 ? "error" : "empty";
       if (requestId === restoreRequestIdRef.current) setRestoreAvailability(nextState);
       return nextState;
     } catch {
@@ -218,18 +232,23 @@ export default function Home() {
     setImportOpen(true);
   };
 
+  const openRuntimeLog = (operationId?: string) => {
+    rememberTrigger(runtimeLogTriggerRef);
+    setRuntimeLogOperationId(operationId);
+    setRuntimeLogOpen(true);
+  };
+
   const pendingPresetSummary = pendingPreset
     ? countChanges(generatePresetConfig(pendingPreset), systemStatus)
     : null;
-  const handleOptimizationComplete = useCallback(async () => {
-    resetExecutedCommands();
-    const [status] = await Promise.all([refreshStatus(), refreshRestoreAvailability()]);
-    return status !== null;
-  }, [refreshRestoreAvailability, refreshStatus, resetExecutedCommands]);
   const handleStatusRefreshComplete = useCallback(async () => {
-    const [status] = await Promise.all([refreshStatus(), refreshRestoreAvailability()]);
-    return status !== null;
+    const [status, availability] = await Promise.all([refreshStatus(), refreshRestoreAvailability()]);
+    return status !== null && availability !== "error";
   }, [refreshRestoreAvailability, refreshStatus]);
+  const handleOptimizationComplete = useCallback((succeeded: boolean) => {
+    if (succeeded) resetExecutedCommands();
+    return handleStatusRefreshComplete();
+  }, [handleStatusRefreshComplete, resetExecutedCommands]);
   useLayoutEffect(() => {
     if (interactionBusy || runtimeLoading || !pendingFocusRef.current) return;
     const target = pendingFocusRef.current;
@@ -241,6 +260,108 @@ export default function Home() {
     const freshStatus = await refreshForAction(categoryId);
     if (freshStatus) syncCategoryToCurrent(categoryId, freshStatus);
   };
+
+  useEffect(() => {
+    if (!activeQuickOperationId) return;
+    const controller = new AbortController();
+    const deadline = Date.now() + 75_000;
+    let nextPoll: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    const finish = (restoration: QuickOptimizationRestoration) => {
+      if (controller.signal.aborted) return;
+      setQuickOptimization(previous => (
+        typeof previous === "object" && previous && previous.outcome !== "request-error" && previous.operationId === activeQuickOperationId
+          ? { ...previous, restoration }
+          : previous
+      ));
+    };
+    const poll = async () => {
+      try {
+        const response = await apiFetch(`/api/quick-optimize/${encodeURIComponent(activeQuickOperationId)}`, {
+          cache: "no-store",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+        });
+        if (response.status === 404) {
+          finish({ outcome: "unknown", remaining: [] });
+          return;
+        }
+        if (!response.ok) throw new Error("Quick optimization restoration status unavailable");
+        const status = await response.json() as QuickOptimizationRestoreStatus;
+        if (!["restoring", "restored", "restore-failed"].includes(status?.outcome)
+          || !Array.isArray(status.remaining)
+          || (status.outcome === "restored" && status.remaining.length !== 0)
+          || (status.memoryRelieved !== undefined && (status.memoryRelieved !== true || status.outcome === "restoring"))
+          || !status.remaining.every(entry => entry && typeof entry.name === "string" && Number.isSafeInteger(entry.pid) && entry.pid > 0)) {
+          throw new Error("Invalid quick optimization restoration status");
+        }
+        if (status.outcome !== "restoring") {
+          finish(status);
+          return;
+        }
+        failures = 0;
+      } catch {
+        if (controller.signal.aborted) return;
+        failures++;
+      }
+      if (controller.signal.aborted) return;
+      if (failures >= 5 || Date.now() >= deadline) {
+        finish({ outcome: "unknown", remaining: [] });
+        return;
+      }
+      nextPoll = setTimeout(() => void poll(), 1_000);
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(nextPoll);
+    };
+  }, [activeQuickOperationId]);
+
+  const handleQuickOptimize = async () => {
+    if (mutationsDisabled || quickOptimizeBusy || quickOptimizeInFlight.current) return;
+    quickOptimizeInFlight.current = true;
+    setQuickOptimization("pending");
+    try {
+      const response = await apiFetch("/api/quick-optimize", { method: "POST" });
+      if (response.status === 409) {
+        setQuickOptimization("operation-busy");
+        return;
+      }
+      if (!response.ok) {
+        const error = await response.json().catch(() => null) as { operationId?: unknown } | null;
+        const operationId = typeof error?.operationId === "string" ? error.operationId : undefined;
+        setQuickOptimization({ outcome: "request-error", operationId });
+        return;
+      }
+      const result: QuickOptimizationResult = await response.json();
+      if (!Array.isArray(result?.adjustments)
+        || !["applied", "reclaimed", "no-pressure", "no-eligible-process", "no-applicable-adjustment", "sample-unavailable", "failed"].includes(result.outcome)) {
+        throw new Error("Invalid quick optimization response");
+      }
+      setQuickOptimization((result.outcome === "applied" || result.restorationPending) && !(result.restorationPending && result.operationId)
+        ? { ...result, restoration: { outcome: "unknown", remaining: [] } }
+        : result);
+    } catch {
+      setQuickOptimization({ outcome: "request-error" });
+    } finally {
+      quickOptimizeInFlight.current = false;
+    }
+  };
+
+  const handleResourceAction = useCallback(async (action: "wslShutdown" | "memReductStop"): Promise<boolean> => {
+    try {
+      const response = await apiFetch("/api/resource-action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, operationId: crypto.randomUUID() }),
+      });
+      if (!response.ok) return false;
+      await refreshStatus();
+      return true;
+    } catch {
+      return false;
+    }
+  }, [refreshStatus]);
 
   return (
     <ClientOnly>
@@ -255,8 +376,10 @@ export default function Home() {
             setRestoreOpen(true);
           }}
           onUninstall={() => { rememberTrigger(uninstallTriggerRef); setUninstallOpen(true); }}
+          onQuickOptimize={() => void handleQuickOptimize()}
+          quickOptimizeBusy={quickOptimizeBusy}
           configActionsDisabled={!configurationReady}
-          disabled={interactionBusy}
+          disabled={interactionBusy || !configurationReady}
           disabledReason="正在读取系统状态，请稍候。"
           mutationDisabled={mutationsDisabled}
           mutationDisabledReason={mutationDisabledMessage}
@@ -285,33 +408,33 @@ export default function Home() {
             </div>
           </div>
         </div>
+        <QuickOptimizationStatus state={quickOptimization} startupRestoration={runtimeCapabilities?.quickRestoration} onShowLog={openRuntimeLog} />
         <AnimatedCollapse open={interactionBusy}>
         {interactionBusy ? (
-          <div className="flex items-center gap-2 border-b border-primary/20 bg-primary/5 px-4 py-2 text-xs text-foreground lg:px-6" role="status" aria-live="polite">
-            <Loader2 className="size-3.5 animate-spin" />正在读取系统状态，请稍候…
-          </div>
+          <Alert className="optimizer-app-notice" role="status" aria-live="polite" icon={<Loader2 className="animate-spin" />}>
+            正在读取系统状态，请稍候…
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!configError}>
         {configError ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive lg:px-6" role={configurationLocked ? "alert" : "status"}>
-            <span>{configError}</span>
-            {configurationLocked ? (
-              <span className="flex items-center gap-2">
+          <Alert className="optimizer-app-notice" variant="destructive" role={configurationLocked ? "alert" : "status"}
+            actions={configurationLocked ? (
+              <>
                 <Button variant="outline" size="sm" onClick={openImport} disabled={interactionBusy}>导入有效配置</Button>
                 <Button variant="destructive" size="sm" disabled={interactionBusy} onClick={() => {
                   discardTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
                   setDiscardConfigOpen(true);
                 }}>放弃原配置</Button>
-              </span>
-            ) : null}
-          </div>
+              </>
+            ) : null}>
+            {configError}
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!categorySyncError}>
         {categorySyncError ? (
-          <div className="flex items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive lg:px-6" role="alert">
-            <span>{categorySyncError.message}</span>
+          <Alert className="optimizer-app-notice" variant="destructive" actions={
             <Button
               type="button"
               variant="ghost"
@@ -321,48 +444,52 @@ export default function Home() {
             >
               <X className="size-3.5" />
             </Button>
-          </div>
+          }>
+            {categorySyncError.message}
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!statusError}>
         {statusError ? (
-          <div className="border-b border-destructive/20 bg-destructive/5 px-4 py-2 text-xs text-destructive lg:px-6" role="alert">
+          <Alert className="optimizer-app-notice" variant="destructive">
             系统状态读取失败，请选择“当前”重试。
-          </div>
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={!!(runtimeError || (runtimeCapabilities && !runtimeCapabilities.mutationsEnabled))}>
         {(runtimeError || (runtimeCapabilities && !runtimeCapabilities.mutationsEnabled)) ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300 lg:px-6" role={runtimeError ? "alert" : "status"}>
-            <span>{mutationDisabledMessage}</span>
-            {runtimeError ? (
+          <Alert className="optimizer-app-notice" variant="warning" role={runtimeError ? "alert" : "status"}
+            actions={runtimeError ? (
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => { pendingFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : currentPresetRef.current; void pollRuntimeCapabilities(); }}
+                onClick={() => {
+                  pendingFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : currentPresetRef.current;
+                  void pollRuntimeCapabilities(runtimeCapabilities?.state === "error");
+                }}
                 disabled={runtimeLoading}
               >
                 <RefreshCw className={runtimeLoading ? "size-3.5 animate-spin" : "size-3.5"} />
                 {runtimeLoading ? "正在重试" : "重新检查"}
               </Button>
-            ) : null}
-          </div>
+            ) : null}>
+            {mutationDisabledMessage}
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <AnimatedCollapse open={(!statusLoading || !!statusError) && changes.unavailable > 0}>
         {(!statusLoading || !!statusError) && changes.unavailable > 0 ? (
-          <div className="flex items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300 lg:px-6" role="status">
-            <AlertTriangle className="size-3.5 shrink-0" />
-            <span>部分项目状态未知，已保留原目标并暂停执行（{changes.unavailable} 项）。重新读取成功前，此提示会持续显示。</span>
-          </div>
+          <Alert className="optimizer-app-notice" variant="warning" role="status">
+            部分项目状态未知，已保留原目标并暂停执行（{changes.unavailable} 项）。重新读取成功前，此提示会持续显示。
+          </Alert>
         ) : null}
         </AnimatedCollapse>
         <div className="optimizer-workspace">
           <Sidebar
             activeCategory={activeCategory}
             onSelect={setActiveCategory}
-            onShowLog={() => { rememberTrigger(runtimeLogTriggerRef); setRuntimeLogOpen(true); }}
+            onShowLog={() => openRuntimeLog()}
             changeCounts={categoryChangeCounts}
             hardware={hardware}
             logOpen={runtimeLogOpen}
@@ -371,7 +498,16 @@ export default function Home() {
           <main ref={mainRef} className="optimizer-main thin-scroll" aria-busy={interactionBusy}>
               <AnimatedSwitch identity={activeCategory} order={categories.findIndex(category => category.id === activeCategory)}>
               <div className="optimizer-category">
-                {currentCategory && (
+                {activeCategory === "dashboard" ? (
+                  <PerformanceDashboard
+                    mutationsDisabled={mutationsDisabled}
+                    mutationDisabledReason={mutationDisabledMessage}
+                    onQuickOptimize={() => void handleQuickOptimize()}
+                    quickOptimizeBusy={quickOptimizeBusy}
+                    quickOptimizePending={quickOptimizePending}
+                    onResourceAction={handleResourceAction}
+                  />
+                ) : currentCategory ? (
                   <CategoryPanel
                     category={currentCategory}
                     config={config}
@@ -382,7 +518,7 @@ export default function Home() {
                     disabled={!configurationReady || interactionBusy}
                     syncing={statusLoading && statusRequestSource === currentCategory.id}
                   />
-                )}
+                ) : null}
               </div>
               </AnimatedSwitch>
           </main>
@@ -392,7 +528,7 @@ export default function Home() {
         <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImport={importConfig} onReturnFocus={() => returnFocus(importTriggerRef)} />
         <OptimizeDialog open={optimizeOpen} onOpenChange={setOptimizeOpen} config={config} preset={activePreset} hardware={hardware} onComplete={handleOptimizationComplete} onReturnFocus={() => returnFocus(optimizeTriggerRef)} />
         <RestoreDialog open={restoreOpen} onOpenChange={setRestoreOpen} availability={restoreAvailability} onRefreshAvailability={refreshRestoreAvailability} onComplete={handleStatusRefreshComplete} onReturnFocus={() => returnFocus(restoreTriggerRef)} />
-        <RuntimeLogDialog open={runtimeLogOpen} onOpenChange={setRuntimeLogOpen} onReturnFocus={() => returnFocus(runtimeLogTriggerRef)} />
+        <RuntimeLogDialog open={runtimeLogOpen} operationId={runtimeLogOperationId} onOpenChange={setRuntimeLogOpen} onReturnFocus={() => returnFocus(runtimeLogTriggerRef)} />
         <UninstallDialog open={uninstallOpen} onOpenChange={setUninstallOpen} availability={restoreAvailability} disabledReason={restoreDisabledReason} onRefreshAvailability={refreshRestoreAvailability} onComplete={handleStatusRefreshComplete} onReturnFocus={() => returnFocus(uninstallTriggerRef)} />
         <Dialog open={presetOpen} onOpenChange={setPresetOpen}>
           <DialogContent

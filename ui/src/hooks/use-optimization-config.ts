@@ -9,13 +9,12 @@ import {
   createCurrentConfig,
   generatePresetConfig,
   getCommandExecution,
-  getItemTarget,
   migrateLegacyV1Config,
   resolveSyncedActivePreset,
   setCommandExecution,
   setItemTarget,
 } from "@/lib/presets";
-import { categories, getOptimizationItem, isOptimizationTargetAllowed } from "@/lib/categories";
+import { categories, isOptimizationTargetAllowed } from "@/lib/categories";
 import { validateConfig, validateLegacyV1Config } from "@/lib/config-validator";
 import { getFastStartupDependencyBlock } from "@/lib/config-dependencies";
 
@@ -215,31 +214,6 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
     setCategorySyncError((previous) => previous?.categoryId === categoryId ? null : previous);
   }, []);
 
-  const toggleItem = useCallback((categoryId: string, itemId: string) => {
-    const metadata = getOptimizationItem(categoryId, itemId);
-    if (metadata?.control === "command") {
-      setState((previous) => {
-        if (hasStoredConfigLock(previous)) return keepStoredConfigLocked(previous);
-        const current = getCommandExecution(previous.config, categoryId, itemId);
-        if (current === undefined) return previous;
-        const nextConfig = setCommandExecution(previous.config, categoryId, itemId, !current);
-        nextConfig.preset = "custom";
-        return { ...previous, config: nextConfig, activePreset: "custom", configError: undefined };
-      });
-      return;
-    }
-    if (metadata?.control !== "switch") return;
-    setState((previous) => {
-      if (hasStoredConfigLock(previous)) return keepStoredConfigLocked(previous);
-      const current = getItemTarget(previous.config, categoryId, itemId);
-      if (typeof current !== "boolean") return previous;
-      if (getFastStartupDependencyBlock(previous.config, categoryId, itemId, !current)) return previous;
-      const nextConfig = setItemTarget(previous.config, categoryId, itemId, !current);
-      nextConfig.preset = "custom";
-      return { ...previous, config: nextConfig, activePreset: "custom", configError: undefined };
-    });
-  }, []);
-
   const mergeSystemStatus = useCallback((status: SystemStatus) => {
     if (configurationLocked) {
       setState((previous) => keepStoredConfigLocked(previous));
@@ -356,18 +330,15 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
     updateTarget,
     updateCommand,
     syncCategoryToCurrent,
-    toggleItem,
     applyPreset,
     importConfig,
     resetExecutedCommands,
     discardStoredConfig,
-    mergeSystemStatus,
     changes,
     configError,
     categorySyncError,
     clearCategorySyncError,
     configurationLocked,
     configurationReady: !awaitingCurrent && !configurationLocked,
-    pendingLegacyMigration: !!pendingLegacyConfig,
   };
 }

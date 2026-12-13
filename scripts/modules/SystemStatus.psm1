@@ -414,7 +414,7 @@ function Get-SystemStatus {
     $status.networkOptimization.disableNagle = @{ current = $nagleValue; description = if ($null -eq $nagleValue) { "Nagle state is mixed or unavailable" } elseif ($nagleValue) { "Nagle algorithm enabled" } else { "Nagle algorithm disabled" } }
 
     $netThrottle = Get-RegistryValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" "NetworkThrottlingIndex"
-    $isThrottleOff = ($netThrottle -eq 4294967295)
+    $isThrottleOff = ($netThrottle -eq -1 -or $netThrottle -eq 4294967295)
     $status.networkOptimization.disableThrottling = @{ current = [bool]$isThrottleOff; description = if ($isThrottleOff) { "Network throttling disabled" } else { "Network throttling enabled (default)" } }
 
     $status.networkOptimization.optimizeTcp = @{ current = $false; description = "Legacy global TCP tweaks are intentionally not applied" }
@@ -433,7 +433,8 @@ function Get-SystemStatus {
         $guid = ([string]$nic.InterfaceGuid).Trim("{}")
         $ifacePath = if ($guid) { "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{$guid}" } else { $null }
         $nameServer = if ($ifacePath) { Get-RegistryValue $ifacePath "NameServer" } else { $null }
-        if (-not [string]::IsNullOrWhiteSpace([string]$nameServer)) { $hasStaticDns = $true }
+        $nicHasStaticDns = -not [string]::IsNullOrWhiteSpace([string]$nameServer)
+        if ($nicHasStaticDns) { $hasStaticDns = $true }
         if ($nic.InterfaceIndex -and $nic.InterfaceIndex -gt 0) {
             try {
                 $dnsServers = @(Get-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop)
@@ -450,8 +451,8 @@ function Get-SystemStatus {
             $hasCustomDns = $false
             break
         }
-        $nicHasCustomDns = ($serverAddresses.Count -eq $cloudflareServers.Count -and ($serverAddresses -join ',') -eq ($cloudflareServers -join ','))
-        if (-not $nicHasCustomDns) { $hasCustomDns = $false; break }
+        $nicHasCustomDns = $nicHasStaticDns -and $serverAddresses.Count -eq $cloudflareServers.Count -and ($serverAddresses -join ',') -eq ($cloudflareServers -join ',')
+        if (-not $nicHasCustomDns) { $hasCustomDns = $false }
     }
     $status.networkOptimization.optimizeDns = @{ current = $hasCustomDns; description = if ($hasCustomDns) { "Cloudflare DNS configured" } else { "DNS: default or mixed" } }
 

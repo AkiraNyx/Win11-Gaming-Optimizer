@@ -7,6 +7,7 @@ import {
   generatePresetConfig,
   getCommandExecution,
   getItemTarget,
+  migrateLegacyV1Config,
   resolveSyncedActivePreset,
   setCommandExecution,
   setItemTarget,
@@ -60,4 +61,36 @@ test("category counts and synced preset use the same changed-state rules", () =>
 
   status.bootOptimization.fastStartup.available = false;
   assert.equal(resolveSyncedActivePreset(changed, status), "current");
+});
+
+test("legacy migration preserves inapplicable items and refuses unknown live states", () => {
+  const config = generatePresetConfig("conservative");
+  const status = matchingStatus(config);
+  const legacy = {
+    version: "1.0",
+    preset: "custom",
+    categories: Object.fromEntries(categories.map(category => [
+      category.id,
+      {
+        enabled: false,
+        items: Object.fromEntries(category.items.map(item => [
+          item.id, category.id === "serviceOptimization" ? { enabled: false, action: "manual" } : false,
+        ])),
+      },
+    ])),
+  };
+
+  const fax = status.serviceOptimization.fax;
+  fax.applicable = false;
+  fax.currentValue = null;
+  const migrated = migrateLegacyV1Config(legacy, status);
+  assert.equal(migrated.success, true);
+  assert.equal(getItemTarget(migrated.config, "serviceOptimization", "fax"), getItemTarget(config, "serviceOptimization", "fax"));
+  assert.equal(countChanges(migrated.config, status).unavailable, 0);
+
+  fax.applicable = true;
+  fax.available = false;
+  const unknown = migrateLegacyV1Config(legacy, status);
+  assert.equal(unknown.success, false);
+  assert.match(unknown.errors.join(" "), /serviceOptimization\.items\.fax requires an available live system status/);
 });
