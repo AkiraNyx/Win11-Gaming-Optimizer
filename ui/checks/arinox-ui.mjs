@@ -599,6 +599,8 @@ async function assertExit(page, label) {
     // Every write is intercepted. Exercise the busy close gate without touching Windows.
     await page.getByRole('button', { name: '执行优化', exact: true }).click();
     await page.getByRole('button', { name: '开始优化', exact: true }).click();
+    // The close button is already hidden while saving the snapshot, before the mock has started.
+    await page.getByRole('dialog').getByText('[OK] Mocked UI operation only', { exact: true }).waitFor();
     await page.waitForFunction(() => document.querySelector('dialog[open]') && !document.querySelector('dialog[open] button[aria-label="关闭"]'));
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('dialog[open]').count(), 1);

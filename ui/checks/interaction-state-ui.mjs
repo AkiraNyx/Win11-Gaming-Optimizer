@@ -151,6 +151,7 @@ export async function runInteractionStateChecks({ page, status, preset, finishOp
     assert.deepEqual((await sent).postDataJSON().reviewedItems, [
       { key: 'windowsUpdate.disableP2P', current: status.windowsUpdate.disableP2P.currentValue, repair: false },
     ]);
+    await page.getByRole('dialog').getByText('[OK] Mocked UI operation only', { exact: true }).waitFor();
     await page.getByRole('progressbar', { name: '优化进度' }).waitFor();
     await closedLock(true); await focusedInside();
     await page.keyboard.press('Escape');
