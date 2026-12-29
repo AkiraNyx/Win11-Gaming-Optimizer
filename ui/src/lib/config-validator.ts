@@ -263,19 +263,3 @@ export function validateLegacyV1Config(config: unknown): LegacyConfigValidationR
     config: structuredClone(normalizedConfig) as unknown as LegacyPresetConfig,
   };
 }
-
-export function isLegacyV1Config(config: unknown): config is LegacyPresetConfig {
-  return validateLegacyV1Config(config).valid;
-}
-
-export function parseConfig(json: string): ConfigValidationResult {
-  try {
-    const parsed = JSON.parse(json) as unknown;
-    if (isLegacyV1Config(parsed)) {
-      return { valid: false, errors: ["version 1.0 requires migration with live system status"] };
-    }
-    return validateConfig(parsed);
-  } catch {
-    return { valid: false, errors: ["JSON is invalid"] };
-  }
-}

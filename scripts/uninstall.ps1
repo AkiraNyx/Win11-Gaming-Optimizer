@@ -58,17 +58,21 @@ if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
 
 $manifests = [System.Collections.ArrayList]::new()
 $discoveryErrors = [System.Collections.ArrayList]::new()
-foreach ($file in @(Get-ChildItem -LiteralPath $outputDirectory -File -Filter "changes_*.json" -ErrorAction SilentlyContinue |
+foreach ($file in @(Get-ChildItem -LiteralPath $outputDirectory -File -Filter "changes_*.json" -ErrorAction Stop |
         Where-Object { $_.Name -match '^changes_\d{8}_\d{6}(?:_[0-9a-f]{8})?\.json$' } |
         Sort-Object LastWriteTimeUtc -Descending)) {
     try {
-        $manifest = Read-OptimizationChangeManifest -Path $file.FullName
+        $manifest = Read-OptimizationChangeManifest -Path $file.FullName -SkipOtherUsers
+        if (-not $manifest) {
+            Write-LogEntry "Skipped an unowned or different user's session: $($file.Name)" -Level "WARN"
+            continue
+        }
         $restoreState = Get-OptimizationManifestRestoreState -Manifest $manifest
         if ($restoreState.State -eq "Inconsistent") {
             throw "Session is marked Restored, but $($restoreState.UnrestoredCount) record(s) still require review; automatic replay is unsafe"
         }
-        if ($restoreState.State -ne "Restored") {
-            $manifests.Add([PSCustomObject]@{ Path = $file.FullName; Manifest = $manifest; CreatedAt = [DateTime]$manifest.CreatedAt }) | Out-Null
+        if ($restoreState.State -ne "Restored" -and $restoreState.UnrestoredCount -gt 0) {
+            $manifests.Add([PSCustomObject]@{ Path = $file.FullName; Manifest = $manifest; CreatedAt = $restoreState.CreatedAt }) | Out-Null
         }
     } catch {
         $discoveryErrors.Add("$($file.FullName): $($_.Exception.Message)") | Out-Null
@@ -81,7 +85,7 @@ if ($manifests.Count -eq 0) {
         Write-LogEntry "No valid unrestored change manifests were found" -Level "ERROR"
         exit 1
     }
-    Write-LogEntry "All recorded optimization sessions have already been restored" -Level "INFO"
+    Write-LogEntry "No restorable optimization sessions for this Windows account" -Level "INFO"
     exit 0
 }
 

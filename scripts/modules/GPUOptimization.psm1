@@ -65,16 +65,15 @@ function Invoke-GPUOptimization {
         $matchedAmd = 0
         foreach ($entry in $entries) {
             if ($applyNvidia -and $entry.Description -match "NVIDIA|GeForce") {
-                Set-RegistryValue -Path $entry.Path -Name "PerfLevelSrc" -Value 8738 -Type DWord -Description "NVIDIA performance level source" | Out-Null
-                Set-RegistryValue -Path $entry.Path -Name "PowerMizerEnable" -Value 1 -Type DWord -Description "Enable NVIDIA PowerMizer policy" | Out-Null
-                Set-RegistryValue -Path $entry.Path -Name "PowerMizerLevel" -Value 1 -Type DWord -Description "NVIDIA maximum performance level" | Out-Null
-                Set-RegistryValue -Path $entry.Path -Name "PowerMizerLevelAC" -Value 1 -Type DWord -Description "NVIDIA maximum AC performance level" | Out-Null
-                Set-RegistryValue -Path $entry.Path -Name "EnableUlps" -Value 0 -Type DWord -Description "Disable NVIDIA ultra-low-power state" | Out-Null
+                foreach ($setting in (Get-OptimizerGpuPolicy NVIDIA).GetEnumerator()) {
+                    Set-RegistryValue -Path $entry.Path -Name $setting.Key -Value $setting.Value -Type DWord -Description "NVIDIA $($setting.Key)" | Out-Null
+                }
                 $matchedNvidia++
             }
             if ($applyAmd -and $entry.Description -match "AMD|Radeon") {
-                Set-RegistryValue -Path $entry.Path -Name "GpuWorkload" -Value 2 -Type DWord -Description "Use AMD graphics workload mode" | Out-Null
-                Set-RegistryValue -Path $entry.Path -Name "EnableUlps" -Value 0 -Type DWord -Description "Disable AMD ultra-low-power state" | Out-Null
+                foreach ($setting in (Get-OptimizerGpuPolicy AMD).GetEnumerator()) {
+                    Set-RegistryValue -Path $entry.Path -Name $setting.Key -Value $setting.Value -Type DWord -Description "AMD $($setting.Key)" | Out-Null
+                }
                 $matchedAmd++
             }
         }

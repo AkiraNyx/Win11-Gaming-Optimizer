@@ -2,6 +2,7 @@
 
 $Script:UtilsPath = Join-Path $PSScriptRoot "..\utils"
 Import-Module (Join-Path $Script:UtilsPath "Registry.psm1") -Force
+Import-Module (Join-Path $Script:UtilsPath "ChangeTracking.psm1")
 
 function Get-PhysicalConnectedAdapters {
     return @(Get-NetAdapter -ErrorAction Stop | Where-Object {
@@ -15,16 +16,15 @@ function Set-TrackedDnsServers {
         [Parameter(Mandatory = $true)][string[]]$ServerAddresses
     )
 
-    $current = @(Get-DnsClientServerAddress -InterfaceIndex $Adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop | Select-Object -ExpandProperty ServerAddresses)
-    if (($current -join ",") -eq ($ServerAddresses -join ",")) { return $false }
+    $current = Get-OptimizerAdapterIpv4DnsState -Adapter $Adapter
+    if (-not $current.Automatic -and ($current.Addresses -join ",") -eq ($ServerAddresses -join ",")) { return $false }
 
-    $ifacePath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{$($Adapter.InterfaceGuid)}"
-    $nameServer = Get-ItemProperty -LiteralPath $ifacePath -Name "NameServer" -ErrorAction SilentlyContinue
-    $wasAutomatic = ($null -eq $nameServer -or [string]::IsNullOrWhiteSpace([string]$nameServer.NameServer))
-    $metadata = @{ WasAutomatic = $wasAutomatic; InterfaceName = [string]$Adapter.Name }
-    $changeId = Register-OptimizationChange -Kind "DnsServers" -Target ([string]$Adapter.InterfaceIndex) -OriginalValue $current -NewValue $ServerAddresses -Description "Set public DNS servers" -Metadata $metadata
+    $metadata = @{ WasAutomatic = $current.Automatic; InterfaceName = [string]$Adapter.Name; InterfaceGuid = ([guid]$Adapter.InterfaceGuid).ToString() }
+    $changeId = Register-OptimizationChange -Kind "DnsServers" -Target ([string]$Adapter.InterfaceIndex) -OriginalValue $current.Addresses -NewValue $ServerAddresses -Description "Set public DNS servers" -Metadata $metadata
     Complete-TrackedOperation -ChangeId $changeId -Action {
-        Set-DnsClientServerAddress -InterfaceIndex $Adapter.InterfaceIndex -ServerAddresses $ServerAddresses -ErrorAction Stop
+        Set-DnsClientServerAddress -InputObject $current.InputObject -ServerAddresses $ServerAddresses -ErrorAction Stop
+        $updated = Get-OptimizerAdapterIpv4DnsState -Adapter $Adapter
+        if ($updated.Automatic -or ($updated.Addresses -join ',') -ne ($ServerAddresses -join ',')) { throw "IPv4 DNS verification failed after apply for $($Adapter.Name)" }
     }
     return $true
 }
@@ -32,63 +32,42 @@ function Set-TrackedDnsServers {
 function Reset-TrackedDnsServers {
     param([Parameter(Mandatory = $true)]$Adapter)
 
-    $current = @(Get-DnsClientServerAddress -InterfaceIndex $Adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop | Select-Object -ExpandProperty ServerAddresses)
-    $ifacePath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{$($Adapter.InterfaceGuid)}"
-    $nameServer = Get-ItemProperty -LiteralPath $ifacePath -Name "NameServer" -ErrorAction SilentlyContinue
-    $wasAutomatic = ($null -eq $nameServer -or [string]::IsNullOrWhiteSpace([string]$nameServer.NameServer))
-    if ($wasAutomatic) { return $false }
-    $changeId = Register-OptimizationChange -Kind "DnsServers" -Target ([string]$Adapter.InterfaceIndex) -OriginalValue $current -NewValue "automatic" -Description "Restore automatic DNS servers" -Metadata @{ WasAutomatic = $false; InterfaceName = [string]$Adapter.Name }
+    $current = Get-OptimizerAdapterIpv4DnsState -Adapter $Adapter
+    if ($current.Automatic) { return $false }
+    $metadata = @{ WasAutomatic = $false; InterfaceName = [string]$Adapter.Name; InterfaceGuid = ([guid]$Adapter.InterfaceGuid).ToString() }
+    $changeId = Register-OptimizationChange -Kind "DnsServers" -Target ([string]$Adapter.InterfaceIndex) -OriginalValue $current.Addresses -NewValue "automatic" -Description "Restore automatic DNS servers" -Metadata $metadata
     Complete-TrackedOperation -ChangeId $changeId -Action {
-        Set-DnsClientServerAddress -InterfaceIndex $Adapter.InterfaceIndex -ResetServerAddresses -ErrorAction Stop
+        Set-DnsClientServerAddress -InputObject $current.InputObject -ResetServerAddresses -ErrorAction Stop
+        if (-not (Get-OptimizerAdapterIpv4DnsState -Adapter $Adapter).Automatic) { throw "IPv4 DNS verification failed after reset for $($Adapter.Name)" }
     }
     return $true
 }
 
-function Disable-TrackedAdapterPowerManagement {
-    param([Parameter(Mandatory = $true)]$Adapter)
+function Set-TrackedAdapterPowerManagement {
+    param(
+        [Parameter(Mandatory = $true)]$Adapter,
+        [Parameter(Mandatory = $true)][ValidateSet("Enabled", "Disabled")][string]$Target
+    )
 
-    $power = Get-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-    $propertyNames = @("ArpOffload", "D0PacketCoalescing", "DeviceSleepOnDisconnect", "NSOffload", "RsnRekeyOffload", "SelectiveSuspend", "WakeOnMagicPacket", "WakeOnPattern")
+    $power = Get-VerifiedAdapterPower $Adapter
     $original = [ordered]@{}
-    $hasEnabledSetting = $false
-    foreach ($propertyName in $propertyNames) {
-        $property = $power.PSObject.Properties[$propertyName]
-        if ($null -ne $property) {
-            $value = [string]$property.Value
-            $original[$propertyName] = $value
-            if ($value -eq "Enabled") { $hasEnabledSetting = $true }
-        }
+    $parameters = @{ InputObject = $power; ErrorAction = "Stop" }
+    foreach ($name in @("ArpOffload", "D0PacketCoalescing", "DeviceSleepOnDisconnect", "NSOffload", "RsnRekeyOffload", "SelectiveSuspend", "WakeOnMagicPacket", "WakeOnPattern")) {
+        $value = [string]$power.$name
+        if (@("Enabled", "Disabled") -notcontains $value -or $value -eq $Target) { continue }
+        $original[$name] = $value
+        $parameters[$name] = $Target
     }
-    if (-not $hasEnabledSetting) { return $false }
+    if (-not $original.Count) { return $false }
 
-    $changeId = Register-OptimizationChange -Kind "NicPowerManagement" -Target ([string]$Adapter.Name) -OriginalValue ([PSCustomObject]$original) -NewValue "Disabled" -Description "Disable adapter power-saving features"
+    $metadata = @{ InterfaceGuid = ([guid]$Adapter.InterfaceGuid).ToString() }
+    $changeId = Register-OptimizationChange -Kind "NicPowerManagement" -Target $Adapter.Name -OriginalValue ([PSCustomObject]$original) -NewValue $Target -Metadata $metadata -Description "Set adapter power management"
     Complete-TrackedOperation -ChangeId $changeId -Action {
-        Disable-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-        Wait-NetAdapterPowerManagementReady -Name $Adapter.Name | Out-Null
-    }
-    return $true
-}
-
-function Enable-TrackedAdapterPowerManagement {
-    param([Parameter(Mandatory = $true)]$Adapter)
-
-    $power = Get-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-    $propertyNames = @("ArpOffload", "D0PacketCoalescing", "DeviceSleepOnDisconnect", "NSOffload", "RsnRekeyOffload", "SelectiveSuspend", "WakeOnMagicPacket", "WakeOnPattern")
-    $original = [ordered]@{}
-    $hasDisabledSetting = $false
-    foreach ($propertyName in $propertyNames) {
-        $property = $power.PSObject.Properties[$propertyName]
-        if ($null -ne $property) {
-            $value = [string]$property.Value
-            $original[$propertyName] = $value
-            if ($value -eq "Disabled") { $hasDisabledSetting = $true }
+        Set-NetAdapterPowerManagement @parameters
+        $updated = Wait-NetAdapterPowerManagementReady -Name $Adapter.Name -InterfaceGuid $Adapter.InterfaceGuid
+        foreach ($name in $original.Keys) {
+            if ([string]$updated.$name -ne $Target) { throw "Adapter power setting verification failed: $name" }
         }
-    }
-    if (-not $hasDisabledSetting) { return $false }
-    $changeId = Register-OptimizationChange -Kind "NicPowerManagement" -Target ([string]$Adapter.Name) -OriginalValue ([PSCustomObject]$original) -NewValue "Enabled" -Description "Enable adapter power-saving features"
-    Complete-TrackedOperation -ChangeId $changeId -Action {
-        Enable-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-        Wait-NetAdapterPowerManagementReady -Name $Adapter.Name | Out-Null
     }
     return $true
 }
@@ -96,7 +75,8 @@ function Enable-TrackedAdapterPowerManagement {
 function Invoke-NetworkOptimization {
     param(
         [PSCustomObject]$Config,
-        [string[]]$Items
+        [string[]]$Items,
+        [string[]]$ExpectedAdapterGuids
     )
 
     Write-LogSection "Network Optimization"
@@ -104,13 +84,17 @@ function Invoke-NetworkOptimization {
     if ((Test-OptimizationItemPlanned -Items $Items -ItemName "disableNagle") -or
         (Test-OptimizationItemPlanned -Items $Items -ItemName "optimizeDns") -or
         (Test-OptimizationItemPlanned -Items $Items -ItemName "disableNicPowerSave")) {
-        $adapters = Get-PhysicalConnectedAdapters
+        $adapters = @(Get-PhysicalConnectedAdapters)
+        $actual = @($adapters | ForEach-Object { ([guid]$_.InterfaceGuid).ToString() } | Sort-Object)
+        if (!$ExpectedAdapterGuids.Count -or ($actual -join ',') -ne ($ExpectedAdapterGuids -join ',')) {
+            throw "Network adapters changed before write. Refresh and review the plan again."
+        }
     }
 
     if (Test-OptimizationItemPlanned -Items $Items -ItemName "disableNagle") {
         $nagleEnabled = [bool](Get-ConfigItemTarget $Config "networkOptimization" "disableNagle")
         foreach ($adapter in $adapters) {
-            $ifacePath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{$($adapter.InterfaceGuid)}"
+            $ifacePath = Get-OptimizerAdapterIpv4RegistryPath -Adapter $adapter
             if (Test-Path -LiteralPath $ifacePath) {
                 if ($nagleEnabled) {
                     Remove-RegistryValue -Path $ifacePath -Name "TcpAckFrequency" -Description "Restore TCP acknowledgement behavior" | Out-Null
@@ -129,7 +113,7 @@ function Invoke-NetworkOptimization {
         if ($throttlingEnabled) {
             Remove-RegistryValue -Path $profilePath -Name "NetworkThrottlingIndex" -Description "Restore network throttling" | Out-Null
         } else {
-            Set-RegistryValue -Path $profilePath -Name "NetworkThrottlingIndex" -Value 4294967295 -Type DWord -Description "Disable multimedia network throttling" | Out-Null
+            Set-RegistryValue -Path $profilePath -Name "NetworkThrottlingIndex" -Value -1 -Type DWord -Description "Disable multimedia network throttling" | Out-Null
         }
     }
 
@@ -158,12 +142,10 @@ function Invoke-NetworkOptimization {
 
     if (Test-OptimizationItemPlanned -Items $Items -ItemName "disableNicPowerSave") {
         $nicPowerTarget = Get-ConfigItemTarget $Config "networkOptimization" "disableNicPowerSave"
-        if ($nicPowerTarget -eq "disabled") {
+        if ($nicPowerTarget -in @("enabled", "disabled")) {
             foreach ($adapter in $adapters) {
-                Disable-TrackedAdapterPowerManagement -Adapter $adapter | Out-Null
+                Set-TrackedAdapterPowerManagement -Adapter $adapter -Target $nicPowerTarget | Out-Null
             }
-        } elseif ($nicPowerTarget -eq "enabled") {
-            foreach ($adapter in $adapters) { Enable-TrackedAdapterPowerManagement -Adapter $adapter | Out-Null }
         }
     }
 }

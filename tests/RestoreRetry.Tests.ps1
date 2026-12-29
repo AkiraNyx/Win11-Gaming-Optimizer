@@ -55,6 +55,7 @@ function New-TestManifest {
         SchemaVersion = 2
         Tool = "Win11Optimizer"
         SessionId = [guid]::NewGuid().ToString("N")
+        UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         CreatedAt = [DateTime]::UtcNow.ToString("o")
         UpdatedAt = [DateTime]::UtcNow.ToString("o")
         CompletedAt = [DateTime]::UtcNow.ToString("o")
@@ -104,7 +105,7 @@ $restoreSource = Get-Content -LiteralPath (Join-Path $repositoryRoot "scripts\re
 $uninstallSource = Get-Content -LiteralPath (Join-Path $repositoryRoot "scripts\uninstall.ps1") -Raw
 Assert-Match $changeTrackingSource 'Get-CimInstance Win32_PageFileSetting -ErrorAction Stop' "Page file restore must fail when page file inventory cannot be read"
 Assert-Match $storageSource 'Get-PagefileSettingSnapshot' "Page file optimization must use the strict snapshot helper"
-Assert-Match $restoreSource 'Ignoring invalid change manifest' "Automatic restore discovery must isolate invalid change manifests"
+Assert-Match $restoreSource 'Automatic restore stopped before making changes' "Automatic restore discovery must stop on an invalid change manifest"
 Assert-Match $restoreSource ([regex]::Escape('changes_\d{8}_\d{6}')) "Automatic restore discovery must ignore stray change filenames"
 Assert-Match $uninstallSource ([regex]::Escape('changes_\d{8}_\d{6}')) "Uninstall discovery must ignore stray change filenames"
 Import-Module -Name (Join-Path $utilsPath "ChangeTracking.psm1") -Force
@@ -122,6 +123,33 @@ if (-not $testRoot.StartsWith($tempBase, [StringComparison]::OrdinalIgnoreCase))
 [IO.Directory]::CreateDirectory($testRoot) | Out-Null
 
 try {
+    $atomic = Join-Path $testRoot "atomic.json"
+    Write-AtomicJsonFile -Path $atomic -Value @([PSCustomObject]@{ Version = 1 })
+    $locked = [IO.File]::Open($atomic, 'Open', 'Read', 'Read')
+    try {
+        $refused = try { Write-AtomicJsonFile -Path $atomic -Value @{Version=2}; $false } catch { $true }
+        if (!$refused -or [IO.File]::ReadAllText($atomic) -notmatch '^\[\s*\{[\s\S]*"Version":\s*1') {
+            throw "Failed replacement must retain the previous valid journal, including single-element arrays"
+        }
+    } finally { $locked.Dispose() }
+    Write-AtomicJsonFile -Path $atomic -Value @{ Version = 3 }
+    Assert-Equal (([IO.File]::ReadAllText($atomic) | ConvertFrom-Json).Version) 3 "Replacement should succeed after unlock"
+    Assert-Equal @(Get-ChildItem $testRoot -Filter "*.tmp").Count 0 "Atomic writes must not leak temporary files"
+    $guardPath = Join-Path $testRoot "baseline.json"
+    $policy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
+    $key = "DeferQualityUpdatesPeriodInDays"
+    $before = @{ "RegistryValue|$policy|$key" = @{ Type = "DWord"; Value = 7 } }
+    Initialize-OptimizationChangeTracker -JournalPath $guardPath -Baseline $before | Out-Null
+    $unexpected = try { Add-RegistryChangeRecord -Path $policy -Name $key -OriginalValue 30 -NewValue 0 -OriginalExists $true -Metadata @{OriginalType="DWord"} } catch { $_.Exception.Message }
+    Assert-Match $unexpected "state changed" "A change from 7 to 30 during backup must not be silently overwritten"
+    Assert-Equal (Read-OptimizationChangeManifest $guardPath).ChangeCount 0 "A rejected stale value must not be journaled"
+    $id = Add-RegistryChangeRecord -Path $policy -Name $key -OriginalValue 7 -NewValue 0 -OriginalExists $true -Metadata @{OriginalType="DWord"}
+    if (!$id) { throw 'Unchanged baseline did not reach the normal journal' }
+    $exportedServices = Join-Path $testRoot "export_services.json"
+    Export-ServiceChanges $exportedServices | Out-Null
+    Export-ServiceChanges $exportedServices | Out-Null
+    Assert-Equal (Read-OptimizationChangeManifest $exportedServices).ChangeCount 0 "Atomic service-only export must exclude registry entries"
+
     $operationsPath = Join-Path $testRoot "operations.json"
     $operations = @(
         (New-TestRecord -Id "op-older" -Sequence 1 -Status "Applied"),
@@ -410,7 +438,7 @@ try {
 
     $restorePointModule = Get-Module RestorePoint
     $limitedRestorePoint = & $restorePointModule {
-        function Enable-ComputerRestore { [CmdletBinding()] param([string]$Drive) }
+        function Enable-ComputerRestore { throw "System Protection was changed" }
         function Get-ComputerRestorePoint { [CmdletBinding()] param() return @() }
         function Start-Sleep { [CmdletBinding()] param([int]$Milliseconds) }
         function Checkpoint-Computer {
@@ -422,11 +450,45 @@ try {
     }
     Assert-Equal $limitedRestorePoint.Success $false "The Windows restore-point frequency limit must remain a warning result"
     Assert-Match $limitedRestorePoint.Message "last 24 hours" "The restore-point frequency warning must explain the 24-hour limit"
+    $disabledPoint = & $restorePointModule {
+        function Enable-ComputerRestore { throw "System Protection was changed" }
+        function Get-ComputerRestorePoint { return @() }
+        function Checkpoint-Computer { throw "System Protection disabled" }
+        New-OptimizationRestorePoint
+    }
+    Assert-Equal $disabledPoint.Success $false "A disabled system drive cannot have a new checkpoint"
+    Assert-Match $disabledPoint.Message "System Protection disabled.*$env:SystemDrive" "A disabled system drive must be reported without enabling it"
 
     $changeTrackingModule = Get-Module ChangeTracking
+    & $changeTrackingModule {
+        $state = @{ Bcd = "OptOut"; Fs = 2; Writes = 0 }
+        function Invoke-CheckedNativeCommand {
+            param($FilePath, $ArgumentList)
+            if ($FilePath -eq "bcdedit.exe") {
+                if ($ArgumentList[0] -eq "/enum") { return @{ Output = @("nx $($state.Bcd)") } }
+                $state.Bcd = $ArgumentList[3]
+            } elseif ($FilePath -eq "fsutil.exe") {
+                if ($ArgumentList[1] -eq "query") { return @{ Output = @("disablelastaccess = $($state.Fs)") } }
+                $state.Fs = [int]$ArgumentList[3]
+            } else { throw "Unexpected native command" }
+            $state.Writes++
+        }
+        $bcd = @{ Kind = "BcdElement"; Target = "nx"; Metadata = @{ Identifier = "{current}" }
+            OriginalExists = $true; OriginalValue = "AlwaysOn"; NewValue = "OptIn" }
+        $fs = @{ Kind = "FsutilBehavior"; Target = "disablelastaccess"; OriginalValue = 0; NewValue = 1 }
+        foreach ($operation in $bcd, $fs) {
+            $message = try { Invoke-OperationRestore $operation } catch { $_.Exception.Message }
+            if ($message -notmatch "conflict" -or $state.Writes) { throw "Must preserve later changes to $($operation.Target)" }
+        }
+        $state.Bcd = "OptIn"
+        $state.Fs = 1
+        foreach ($operation in $bcd, $fs) { Invoke-OperationRestore $operation; Invoke-OperationRestore $operation }
+        if ($state.Bcd -ne "AlwaysOn" -or $state.Fs -ne 0 -or $state.Writes -ne 2) { throw "Repeated native rollback must be idempotent" }
+    }
     $pagefileState = @{ AutomaticManagedPagefile = $false; Settings = [System.Collections.ArrayList]::new() }
     $pagefileState.Settings.Add([PSCustomObject]@{ Name = "C:\pagefile.sys"; InitialSize = 1024; MaximumSize = 2048 }) | Out-Null
     $pagefileOperation = New-TestRecord -Id "pagefile-exact-restore" -Sequence 1 -Kind "PageFileConfiguration" -Status "Applied" -OriginalValue ([PSCustomObject]@{ AutomaticManagedPagefile = $false; Settings = @() })
+    $pagefileOperation.NewValue = [PSCustomObject]@{ AutomaticManagedPagefile = $true; Settings = @() }
     $pagefileRemoveCalls = [System.Collections.ArrayList]::new()
     & $changeTrackingModule {
         param($State, $Operation, $RemoveCalls)
@@ -469,35 +531,141 @@ try {
             $State.Settings.Add($newSetting) | Out-Null
             return $newSetting
         }
-        try { Invoke-OperationRestore -Operation $Operation } finally {
+        $message = try { Invoke-OperationRestore -Operation $Operation } catch { $_.Exception.Message }
+        if ($message -notmatch "conflict" -or $RemoveCalls.Count) { throw "A manual page file added after optimization must be retained" }
+        $State.AutomaticManagedPagefile = $true
+        try { Invoke-OperationRestore -Operation $Operation; Invoke-OperationRestore -Operation $Operation } finally {
             Remove-Item Function:\Get-CimInstance,Function:\Set-CimInstance,Function:\Remove-CimInstance,Function:\New-CimInstance -Force -ErrorAction SilentlyContinue
         }
     } $pagefileState $pagefileOperation $pagefileRemoveCalls
     Assert-Equal $pagefileState.Settings.Count 0 "Page file restore must remove settings that were not present in the original snapshot"
     Assert-Equal (($pagefileRemoveCalls.ToArray()) -join ",") "C:\pagefile.sys" "Page file restore must reconcile the current setting set"
 
+    # Disabling automatic management can stop between switching modes and removing the last file.
+    & $changeTrackingModule {
+        $saved = @(
+            [pscustomobject]@{ Name='C:\pagefile.sys'; InitialSize=1024; MaximumSize=2048 },
+            [pscustomobject]@{ Name='D:\pagefile.sys'; InitialSize=2048; MaximumSize=4096 }
+        )
+        $machine = @{ Auto=$false; Files=@($saved[1].PSObject.Copy()); Writes=0 }
+        function Get-CimInstance {
+            param($Class)
+            if ($Class -eq 'Win32_ComputerSystem') { return @{ AutomaticManagedPagefile=$machine.Auto } }
+            return $machine.Files
+        }
+        function Set-CimInstance {
+            param($Property)
+            if ($Property.AutomaticManagedPagefile -ne $true) { throw 'Unexpected page file edit' }
+            $machine.Auto = $true
+            $machine.Writes++
+        }
+        function Remove-CimInstance { throw 'Unexpected page file removal' }
+        function New-CimInstance { throw 'Unexpected page file creation' }
+        foreach ($status in 'Applied','Pending','Failed') {
+            $machine.Auto = $false
+            $op = [pscustomobject]@{Kind='PageFileConfiguration'; Status=$status; NewValue='disabled'
+                OriginalValue=@{AutomaticManagedPagefile=$true; Settings=$saved} }
+            $before = $machine.Writes
+            if ($status -ne 'Applied') { $machine.Files[0].MaximumSize++ }
+            $conflict = try { Invoke-OperationRestore $op } catch { $_.Exception.Message }
+            if ($conflict -notmatch 'conflict' -or $machine.Writes -ne $before) { throw 'Later page file changes must be preserved' }
+            if ($status -eq 'Applied') { continue }
+            $machine.Files[0].MaximumSize--
+            Invoke-OperationRestore $op
+            Invoke-OperationRestore $op
+            if (!$machine.Auto -or $machine.Writes -ne ($before + 1)) { throw "Automatic management was not restored once for $status" }
+        }
+    }
+
+    $resumePath = Join-Path $testRoot 'pagefile-restore.json'
+    $pagefileOperation.OriginalValue.Settings = @(
+        [pscustomobject]@{Name='C:\pagefile.sys'; InitialSize=1024; MaximumSize=2048},
+        [pscustomobject]@{Name='D:\pagefile.sys'; InitialSize=2048; MaximumSize=4096}
+    )
+    $pagefileOperation.PSObject.Properties.Remove('RestoreStarted')
+    Write-TestManifest $resumePath (New-TestManifest -Operations @($pagefileOperation))
+    & $changeTrackingModule {
+        param($Path)
+        $machine = @{ Auto = $true; Files = [Collections.ArrayList]::new(); Creates = 0 }
+        function Get-CimInstance {
+            param($Class)
+            if ($Class -eq 'Win32_ComputerSystem') { return @{ AutomaticManagedPagefile = $machine.Auto } }
+            return $machine.Files.ToArray()
+        }
+        function Set-CimInstance {
+            param($Property)
+            if (!$Property.ContainsKey('AutomaticManagedPagefile')) { throw 'Repeated page file write' }
+            $machine.Auto = $Property.AutomaticManagedPagefile
+        }
+        function Remove-CimInstance { throw 'Unexpected removal of existing file' }
+        function New-CimInstance {
+            param($Class, $Property)
+            $machine.Creates++
+            if ($machine.Creates -eq 2) { throw 'fixture interruption' }
+            [void]$machine.Files.Add([pscustomobject]$Property)
+        }
+        $first = Invoke-OptimizationManifestRestore $Path {} {}
+        if ($first.Success -or !$first.Errors[0].Contains('fixture interruption') -or !(Read-OptimizationChangeManifest $Path).Operations[0].RestoreStarted) { throw "Failed to checkpoint page file restore: $($first.Errors)" }
+        $machine.Files[0].InitialSize++
+        $conflict = Invoke-OptimizationManifestRestore $Path {} {}
+        if ($conflict.Errors[0] -notmatch 'conflict' -or $machine.Creates -ne 2) { throw 'An edited page file must not be overwritten on retry' }
+        $machine.Files[0].InitialSize--
+        $retry = Invoke-OptimizationManifestRestore $Path {} {}
+        if (!$retry.Success -or $machine.Creates -ne 3 -or $machine.Files.Count -ne 2) { throw "Retry must create only the missing file: $($retry.Errors)" }
+    } $resumePath
+
     $originalPowerGuid = "381b4222-f694-41f0-9685-ff5bb260df2e"
     $createdPowerGuid = "11111111-2222-3333-4444-555555555555"
 
     $activeSchemeCalls = [System.Collections.ArrayList]::new()
     $activeSchemeOperation = New-TestRecord -Id "power-active" -Sequence 1 -Kind "PowerActiveScheme" -Status "Applied" -Target $createdPowerGuid -OriginalValue $originalPowerGuid
+    $activeSchemeOperation.NewValue = $createdPowerGuid
     & $changeTrackingModule {
         param($Operation, $Calls)
         function Invoke-CheckedNativeCommand {
             param([string]$FilePath, [string[]]$ArgumentList)
             $Calls.Add("$FilePath $($ArgumentList -join ' ')") | Out-Null
-            $output = if ($ArgumentList[0] -eq "/getactivescheme") { @("Power Scheme GUID: $($Operation.OriginalValue)") } else { @() }
+            $output = if ($ArgumentList[0] -eq "/getactivescheme") {
+                if ($Calls.Count -eq 1) { "Power Scheme GUID: $($Operation.NewValue)" } else { "Power Scheme GUID: $($Operation.OriginalValue)" }
+            } else { @() }
             return [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = $output; Command = $FilePath }
         }
         Invoke-OperationRestore -Operation $Operation
     } $activeSchemeOperation $activeSchemeCalls
-    Assert-Equal (($activeSchemeCalls.ToArray()) -join ",") "powercfg.exe /setactive $originalPowerGuid,powercfg.exe /getactivescheme" "Active power scheme restore must set and verify the saved scheme"
+    Assert-Equal (($activeSchemeCalls.ToArray()) -join ",") "powercfg.exe /getactivescheme,powercfg.exe /setactive $originalPowerGuid,powercfg.exe /getactivescheme" "Active power scheme restore must compare, set and verify the saved scheme"
 
     $deleteSchemeCalls = [System.Collections.ArrayList]::new()
     $deleteSchemeState = @{ ListCount = 0 }
     $deleteSchemeOperation = New-TestRecord -Id "power-created" -Sequence 2 -Kind "PowerSchemeCreated" -Status "Applied" -Target $createdPowerGuid -OriginalExists $false -OriginalValue $null
+    $deleteSchemeOperation.Metadata = @{ CreatedFingerprint = "original" }
+    & $changeTrackingModule {
+        param($Operation, $Fallback)
+        $state = @{ Name = "User plan"; Battery = 9; Deletes = 0 }
+        function Invoke-CheckedNativeCommand {
+            param($FilePath,$ArgumentList)
+            switch ($ArgumentList[0]) {
+                '/list' { return @{ Output = @($Operation.Target) } }
+                '/getactivescheme' { return @{ Output = @($Fallback) } }
+                '/qh' { return @{ Output = @("$($Operation.Target) ($($state.Name))","AC: 0x00000001",("DC: 0x{0:x8}" -f $state.Battery)) } }
+                default { $state.Deletes++; throw 'Unexpected powercfg write' }
+            }
+        }
+        $Operation.Metadata.CreatedFingerprint = Get-OptimizerSchemeFingerprint $Operation.Target
+        $state.Name = 'Renamed'
+        $renamed = try { Invoke-OperationRestore $Operation } catch { $_.Exception.Message }
+        $state.Name = 'User plan'
+        $state.Battery++
+        $edited = try { Invoke-OperationRestore $Operation } catch { $_.Exception.Message }
+        $Operation.Metadata.CreatedFingerprint = $null
+        $legacy = try { Invoke-OperationRestore $Operation } catch { $_.Exception.Message }
+        if ($renamed -notmatch 'conflict' -or $edited -notmatch 'conflict' -or $legacy -notmatch 'conflict' -or $state.Deletes) {
+            throw "Customized and unverified schemes must never be deleted"
+        }
+        $Operation.Metadata.CreatedFingerprint = 'original'
+    } $deleteSchemeOperation $originalPowerGuid
     & $changeTrackingModule {
         param($Operation, $Calls, $State, $FallbackGuid)
+        function Get-OptimizerSchemeFingerprint { return "original" }
         function Invoke-CheckedNativeCommand {
             param([string]$FilePath, [string[]]$ArgumentList)
             $Calls.Add("$FilePath $($ArgumentList -join ' ')") | Out-Null
@@ -607,6 +775,96 @@ try {
     Assert-Equal $nativeResult.Success $true "Successful native commands that write to stderr must not become terminating PowerShell errors"
     Assert-Equal $nativeResult.ExitCode 0 "The native command exit code must remain authoritative"
 
+    $catalogRoot = Join-Path $testRoot "restore_catalog"
+    [void][IO.Directory]::CreateDirectory($catalogRoot)
+    $earlierCatalogFile = Join-Path $catalogRoot "changes_20260101_010101.json"
+    $latestCatalogFile = Join-Path $catalogRoot "changes_20260102_010101.json"
+    $earlierCatalogEntry = New-TestManifest -Operations @((New-TestRecord -Id "earlier" -Sequence 1 -Kind "PowerSchemeCreated" -Status "Applied"))
+    $earlierCatalogEntry.CreatedAt = "2026-01-01T01:01:01Z"
+    Write-TestManifest -Path $earlierCatalogFile -Manifest $earlierCatalogEntry
+    $discoveryFunction = [scriptblock]::Create($restoreSource).Ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-LatestChangeManifestPath"
+    }, $true)
+    . ([scriptblock]::Create($discoveryFunction.Extent.Text))
+    $outputDirectory = $catalogRoot
+    [IO.File]::WriteAllText((Join-Path $catalogRoot "changes_unofficial.json"), "invalid")
+    Assert-Equal (Get-LatestChangeManifestPath) $earlierCatalogFile "Names outside the optimizer journal pattern are unrelated to replay order"
+    $foreign = New-TestManifest -RegistryChanges @((New-TestRecord -Id "other" -Sequence 1 -Kind "RegistryValue" -Status "Applied" -Metadata @{ Path = "HKCU:\Software\Example" }))
+    $foreign.UserSid = "S-1-5-21-1234-5678-9876-4321"
+    Write-TestManifest -Path $latestCatalogFile -Manifest $foreign
+    Assert-Equal (Get-LatestChangeManifestPath) $earlierCatalogFile "Automatic rollback must skip other Windows accounts"
+    $foreignError = try { Invoke-OptimizationManifestRestore $latestCatalogFile { throw "unsafe registry write" } { throw "unsafe service write" } } catch { $_.Exception.Message }
+    Assert-Match $foreignError "ownership" "Explicit rollback must reject a foreign session before any mutation"
+    $foreign.PSObject.Properties.Remove("UserSid")
+    Write-TestManifest -Path $latestCatalogFile -Manifest $foreign
+    Assert-Equal (Get-LatestChangeManifestPath) $earlierCatalogFile "Legacy HKCU journals must not run in an unknown profile"
+    $foreign.RegistryChanges[0].Metadata.Path = "HKLM:\Software\Example"
+    Assert-Equal (Test-OptimizationManifestOwner $foreign) $true "Machine-only v2 records remain usable"
+    $foreign.SchemaVersion = 3
+    Write-TestManifest $latestCatalogFile $foreign
+    $missingOwner = try { Get-LatestChangeManifestPath } catch { $_.Exception.Message }
+    Assert-Match $missingOwner "Missing Windows account SID" "A broken modern session must not silently select an older one"
+    $foreign | Add-Member -NotePropertyName UserSid -NotePropertyValue "invalid"
+    Write-TestManifest $latestCatalogFile $foreign
+    $badOwner = try { Get-LatestChangeManifestPath } catch { $_.Exception.Message }
+    Assert-Match $badOwner "Invalid Windows account SID" "Invalid modern ownership must block automatic replay"
+    [IO.File]::WriteAllText($latestCatalogFile, "invalid")
+    $discoveryError = try { Get-LatestChangeManifestPath } catch { $_.Exception.Message }
+    Assert-Match $discoveryError 'Automatic restore stopped.*changes_20260102_010101\.json' "Corrupt newest journal must block automatic rollback of an older valid session"
+    $latestCatalogEntry = New-TestManifest -Operations @(
+        (New-TestRecord -Id "latest" -Sequence 1 -Kind "PowerSchemeCreated" -Status "Applied"),
+        (New-TestRecord -Id "duplicate" -Sequence 1 -Kind "PowerSchemeCreated" -Status "Applied")
+    )
+    Write-TestManifest -Path $latestCatalogFile -Manifest $latestCatalogEntry
+    $discoveryError = try { Get-LatestChangeManifestPath } catch { $_.Exception.Message }
+    Assert-Match $discoveryError 'sequence 1 is duplicated' "Automatic discovery must reject malformed records before picking any session"
+    Assert-Equal (Get-OptimizationManifestRestoreState -Manifest (Read-OptimizationChangeManifest -Path $earlierCatalogFile)).State "Restorable" "An explicit source can validate independently of a separate malformed session"
+
+    $serviceModule = Get-Module Service
+    & $serviceModule {
+        $state = @{ Mode = "Disabled"; Status = "StartPending"; Calls = [System.Collections.ArrayList]::new(); FailStart = $false }
+        function Get-SafeService { [PSCustomObject]@{ Name = "SysMain"; Status = $state.Status; DisplayName = "fixture" } }
+        function Get-Service { [CmdletBinding()] param([string]$Name) Get-SafeService }
+        function Get-ServiceStartupMode { param($Service) $state.Mode }
+        function Add-ServiceChangeRecord { throw "Unrestorable service baseline was journaled" }
+        function Set-ServiceStartupMode {
+            param([string]$ServiceName, [string]$StartupType)
+            [void]$state.Calls.Add($StartupType)
+            $state.Mode = $StartupType
+        }
+        function Start-Service {
+            [CmdletBinding()] param([string]$Name)
+            [void]$state.Calls.Add("Start")
+            if ($state.Mode -eq "Disabled" -or $state.FailStart) { throw "Fixture start failed" }
+            $state.Status = "Running"
+        }
+        $apply = Set-ServiceStartup -ServiceName "SysMain" -StartupType "Manual"
+        if ($apply.Success -or $state.Calls.Count -gt 0) { throw "A transitional service cannot be written or journaled" }
+        $change = [PSCustomObject]@{ Target = "SysMain"; OriginalValue = "Disabled"; Metadata = [PSCustomObject]@{ OriginalState = "Running" } }
+        $state.Status = "Stopped"
+        $state.FailStart = $true
+        $startError = try { Restore-ServiceChangeRecord -Change $change } catch { $_.Exception.Message }
+        if ($startError -ne "Fixture start failed" -or $state.Mode -ne "Disabled" -or ($state.Calls -join ',') -ne "Manual,Start,Disabled") { throw "A failed start must leave the startup mode disabled and retryable" }
+        $state.Calls.Clear()
+        $state.FailStart = $false
+        Restore-ServiceChangeRecord -Change $change
+        if ($state.Status -ne "Running" -or $state.Mode -ne "Disabled" -or ($state.Calls -join ',') -ne "Manual,Start,Disabled") { throw "Restoring disabled-but-running must start before the final disable" }
+        $state.Calls.Clear()
+        $change.OriginalValue = "Manual"
+        $change.Metadata.OriginalState = "StartPending"
+        Restore-ServiceChangeRecord -Change $change -WarningAction SilentlyContinue
+        if ($state.Status -ne "Running" -or $state.Mode -ne "Manual" -or ($state.Calls -join ',') -ne "Manual") { throw "A legacy transient-state record should recover its startup setting without changing the running service" }
+        $state.Calls.Clear()
+        $change = [PSCustomObject]@{ Target = "SysMain"; OriginalValue = "Automatic"; NewValue = "Disabled"; Metadata = @{ OriginalState = "Stopped" } }
+        $conflict = try { Restore-ServiceChangeRecord $change } catch { $_.Exception.Message }
+        if ($conflict -notmatch "conflict" -or $state.Calls.Count) { throw "Startup changes made after optimization must be preserved" }
+        $state.Mode = "Disabled"
+        Restore-ServiceChangeRecord $change
+        Restore-ServiceChangeRecord $change
+        if ($state.Status -ne "Running" -or ($state.Calls -join ',') -ne "Automatic") { throw "Startup rollback must not stop the running service or replay twice" }
+    }
+
     $backupDirectory = Join-Path $testRoot "backup_service_array"
     [IO.Directory]::CreateDirectory($backupDirectory) | Out-Null
     $backupManifest = [PSCustomObject][ordered]@{
@@ -630,6 +888,28 @@ try {
     )
     $serviceCalls = [System.Collections.ArrayList]::new()
     $backupModule = Get-Module Backup
+    $backupValidationErrors = & $backupModule {
+        param($BackupPath, $Manifest)
+        function Assert-TrustedBackupStorage { return $true }
+        function Invoke-CheckedNativeCommand { throw "Backup reached a native mutation before validation" }
+        function Set-Service { throw "Backup reached a service mutation before validation" }
+        foreach ($status in @("Creating", "Failed", "Completed")) {
+            $Manifest | Add-Member -NotePropertyName Status -NotePropertyValue $status -Force
+            $Manifest.ServicesSnapshot = if ($status -eq "Completed") { "missing_services.json" } else { "services_snapshot.json" }
+            [IO.File]::WriteAllText((Join-Path $BackupPath "backup_manifest.json"), ($Manifest | ConvertTo-Json -Depth 8))
+            try { Restore-OptimizationBackup -BackupPath $BackupPath -SkipRegistry -SkipPower } catch { $_.Exception.Message }
+        }
+        $Manifest.PSObject.Properties.Remove("Status")
+        $Manifest.ServicesSnapshot = $null
+        [IO.File]::WriteAllText((Join-Path $BackupPath "backup_manifest.json"), ($Manifest | ConvertTo-Json -Depth 8))
+        try { Restore-OptimizationBackup -BackupPath $BackupPath } catch { $_.Exception.Message }
+    } $backupDirectory $backupManifest
+    Assert-Match $backupValidationErrors[0] 'not completed \(Creating\)' "A partially written backup manifest must block recovery"
+    Assert-Match $backupValidationErrors[1] 'not completed \(Failed\)' "A backup whose capture failed must block recovery"
+    Assert-Match $backupValidationErrors[2] 'Missing or empty backup artifact' "Modern backups must preflight referenced files"
+    Assert-Match $backupValidationErrors[3] 'no verified restorable artifacts' "Legacy manifests require actual recovery evidence"
+    $backupManifest.ServicesSnapshot = "services_snapshot.json"
+    Write-TestManifest -Path (Join-Path $backupDirectory "backup_manifest.json") -Manifest $backupManifest
     $backupResult = & $backupModule {
         param($BackupPath, $Calls)
         function Set-Service {
@@ -704,6 +984,7 @@ try {
     $powerCalls = [System.Collections.ArrayList]::new()
     $powerResult = & $backupModule {
         param($BackupPath, $Calls, $SavedGuid)
+        $state = @{ AC = 99 }
         function Invoke-CheckedNativeCommand {
             [CmdletBinding()]
             param([string]$FilePath, [string[]]$ArgumentList)
@@ -711,6 +992,15 @@ try {
             $output = switch ($ArgumentList[0]) {
                 "/list" { @("Power Scheme GUID: $SavedGuid") }
                 "/getactivescheme" { @("Power Scheme GUID: $SavedGuid") }
+                "/import" { $state.Temp = $ArgumentList[2] }
+                "/qh" {
+                    $ac = if ($ArgumentList[1] -eq $state.Temp) { 5 } else { $state.AC }
+                    @("Scheme: $($ArgumentList[1])", "  Subgroup: 11111111-2222-3333-4444-555555555555",
+                        "    Setting: 77777777-2222-3333-4444-555555555555", "      Range: 0x00000064",
+                        ("    AC: 0x{0:x8}" -f $ac), "    DC: 0x00000003")
+                }
+                "/setacvalueindex" { $state.AC = [int]$ArgumentList[4] }
+                "/delete" { if ($ArgumentList[1] -ne $state.Temp -or $state.Temp -eq $SavedGuid) { throw "Unsafe scheme deletion" } }
                 default { @() }
             }
             return [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = $output; Command = $FilePath }
@@ -724,7 +1014,7 @@ try {
     } $backupDirectory $powerCalls $savedPowerGuid
     Assert-Equal $powerResult.Success $true "An existing saved power scheme must be reactivated"
     Assert-Equal $powerResult.RestoredCount 1 "The saved power scheme must count as one restored item"
-    Assert-Equal (($powerCalls.ToArray()) -join ",") "powercfg.exe /list,powercfg.exe /setactive $savedPowerGuid,powercfg.exe /getactivescheme" "An existing saved power scheme must not be imported as a duplicate"
+    Assert-Equal (($powerCalls | ForEach-Object { $_.Split(" ")[1] }) -join ",") "/list,/import,/qh,/qh,/setacvalueindex,/setactive,/getactivescheme,/qh,/delete" "Only changed indexes should be copied from the temporary plan, verified and cleaned up"
 
     Write-Output "Restore retry regression tests passed"
 } finally {

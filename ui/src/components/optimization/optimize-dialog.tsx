@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from "react";
+import { Alert } from "@/components/ui/alert";
 import { AnimatedFade, AnimatedProgress } from "@/components/ui/animated-region";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,10 +10,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { AlertTriangle, Play, CheckCircle, XCircle, Loader2, Terminal, RotateCcw } from "lucide-react";
+import { Play, CheckCircle, XCircle, Loader2, Terminal, RotateCcw } from "lucide-react";
 import type { PresetConfig, PresetLevel } from "@/types/optimization";
 import type { HardwareInfo } from "@/types/hardware";
-import { useSnapshotHistory } from "@/hooks/use-snapshot-history";
+import { saveSnapshot } from "@/lib/snapshots";
+import type { reviewedChanges } from "@/lib/presets";
 import { apiFetch } from "@/lib/api";
 import { getMutationErrorMessage } from "@/lib/api-errors";
 import { useWindowCloseBlock } from "@/hooks/use-window-close-block";
@@ -36,7 +38,8 @@ interface OptimizeDialogProps {
   config: PresetConfig;
   preset: PresetLevel;
   hardware: HardwareInfo;
-  onComplete?: () => Promise<boolean>;
+  review: ReturnType<typeof reviewedChanges>;
+  onComplete?: (succeeded: boolean) => Promise<boolean>;
   onReturnFocus?: () => void;
 }
 
@@ -46,6 +49,7 @@ export function OptimizeDialog({
   config,
   preset,
   hardware,
+  review,
   onComplete,
   onReturnFocus,
 }: OptimizeDialogProps) {
@@ -64,7 +68,6 @@ export function OptimizeDialog({
   const completionNotifiedRef = useRef(false);
   const operationIdRef = useRef<string | null>(null);
   const pollFailureCountRef = useRef(0);
-  const { saveSnapshot } = useSnapshotHistory();
   useWindowCloseBlock(open && (!!status?.running || restarting || finalizing));
 
   const stopPolling = useCallback(() => {
@@ -80,7 +83,9 @@ export function OptimizeDialog({
     if (!operationId) return;
     pollInFlightRef.current = true;
     try {
-      const response = await apiFetch(`/api/status?operationId=${encodeURIComponent(operationId)}`);
+      const response = await apiFetch(`/api/status?operationId=${encodeURIComponent(operationId)}`, {
+        signal: AbortSignal.timeout(5_000),
+      });
       if (response.status === 409) {
         stopPolling();
         setError("本次优化的状态已失效，无法确认执行结果。");
@@ -102,14 +107,14 @@ export function OptimizeDialog({
       if (!nextStatus.running) {
         stopPolling();
         if (
-          nextStatus.phase === "done"
-          && nextStatus.result?.exitCode === 0
+          (nextStatus.phase === "done" || nextStatus.phase === "error")
+          && Number.isInteger(nextStatus.result?.exitCode)
           && !completionNotifiedRef.current
         ) {
           completionNotifiedRef.current = true;
           setFinalizing(true);
           try {
-            const refreshed = await onComplete?.();
+            const refreshed = await onComplete?.(nextStatus.phase === "done" && nextStatus.result?.exitCode === 0);
             setRefreshWarning(refreshed === false);
           } catch {
             setRefreshWarning(true);
@@ -174,7 +179,7 @@ export function OptimizeDialog({
   };
 
   const start = async (skipSnapshot = false) => {
-    if (startingRef.current || status?.running) return;
+    if (startingRef.current || status?.running || !review.length) return;
     startingRef.current = true;
     completionNotifiedRef.current = false;
     pollFailureCountRef.current = 0;
@@ -216,7 +221,8 @@ export function OptimizeDialog({
       const response = await apiFetch("/api/optimize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ config, operationId }),
+        signal: AbortSignal.timeout(15_000),
+        body: JSON.stringify({ config, operationId, reviewedItems: review.map(({ key, current, repair, adapterGuids }) => ({ key, current, repair, adapterGuids })) }),
       });
       if (!response.ok) {
         let message = "无法启动优化";
@@ -258,6 +264,7 @@ export function OptimizeDialog({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ restart: true }),
+        signal: AbortSignal.timeout(15_000),
       });
       if (!response.ok) throw new Error("无法安排重启");
       setRestartConfirmation(false);
@@ -281,25 +288,33 @@ export function OptimizeDialog({
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><Terminal className="size-5" /> 执行优化</DialogTitle>
-          <DialogDescription>使用当前配置执行优化，并在执行前保存配置快照。</DialogDescription>
+          <DialogDescription>仅执行清单中的项目，开始前将保存配置快照。</DialogDescription>
         </DialogHeader>
         <div className="min-w-0 space-y-4" aria-live="polite">
+          {!status && (
+            <ul aria-label="本次执行清单" className="max-h-[35vh] space-y-2 overflow-y-auto text-sm">
+              {review.map(item => (
+                <li key={item.key}>
+                  {item.name} · {item.from && !item.dependency ? `${item.from} → ` : ""}{item.label}{item.repair ? "（修复不一致）" : item.dependency ? "（联动检查）" : ""}
+                  {item.risk && <p className="text-destructive">高风险 · {item.risk}</p>}
+                </li>
+              ))}
+            </ul>
+          )}
           {error ? (
-            <div className="rounded-md border border-destructive/20 bg-destructive/10 p-3 text-sm text-destructive" role="alert">
+            <Alert variant="destructive">
               {error}
-            </div>
+            </Alert>
           ) : null}
           {snapshotWarning ? (
-            <div className="flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300" role="alert">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span>无法保存优化前配置快照。继续执行后，应用内将缺少这份配置记录；执行脚本仍会在写入前尝试创建系统变更日志。</span>
-            </div>
+            <Alert variant="warning">
+              无法保存优化前配置快照。继续执行后，应用内将缺少这份配置记录；执行脚本仍会在写入前尝试创建系统变更日志。
+            </Alert>
           ) : null}
           {restartConfirmation ? (
-            <div className="flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300" role="alert">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span>确认后，Windows 将在 5 秒后重启。请先保存其他应用中的工作。</span>
-            </div>
+            <Alert variant="warning">
+              确认后，Windows 将在 5 秒后重启。请先保存其他应用中的工作。
+            </Alert>
           ) : null}
           {status && (
             <div className="min-w-0 space-y-3">
@@ -336,22 +351,30 @@ export function OptimizeDialog({
                 ))}
                 {status.running && <div className="flex items-center gap-1 text-primary"><Loader2 className="size-3 animate-spin" /> 处理中…</div>}
               </div>
-              {finalizing ? <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><Loader2 className="size-4 animate-spin" />正在重新读取系统状态…</div> : null}
+              {finalizing ? <Alert role="status" icon={<Loader2 className="animate-spin" />}>正在重新读取系统状态…</Alert> : null}
               {isDone ? (
-                <AnimatedFade
-                  className={"flex items-center gap-2 rounded-md border p-3 text-sm " + (completedWithWarnings ? "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300" : ok ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-destructive/20 bg-destructive/10 text-destructive")}
-                  role={ok ? "status" : "alert"}
-                >
-                  {completedWithWarnings ? <><AlertTriangle className="size-4" /> 优化完成，但有警告。请查看日志，部分调整可能需要重启电脑后生效。</> : ok ? <><CheckCircle className="size-4" /> 优化完成，建议重启电脑。</> : <><XCircle className="size-4" /> 执行出错，请查看日志。</>}
+                <AnimatedFade role={ok ? "status" : "alert"}>
+                  <Alert
+                    variant={completedWithWarnings ? "warning" : ok ? "success" : "destructive"}
+                    role="presentation"
+                    icon={completedWithWarnings ? undefined : ok ? <CheckCircle /> : <XCircle />}
+                  >
+                    {completedWithWarnings
+                      ? "优化完成，但有警告。请查看日志，部分调整可能需要重启电脑后生效。"
+                      : ok ? "优化完成，建议重启电脑。" : "执行出错，请查看日志。"}
+                  </Alert>
                 </AnimatedFade>
               ) : null}
               {refreshWarning ? (
-                <div className="flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300" role="status">
-                  <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                  <span>优化已完成，但系统状态重新读取失败。请稍后选择“当前”重试。</span>
-                </div>
+                <Alert variant="warning" role="status">
+                  无法重新读取系统状态或恢复记录。请稍后选择“当前”重试系统状态，或打开“恢复设置”重试记录。
+                </Alert>
               ) : null}
-              {resultUnknown ? <div className="flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300" role="alert"><AlertTriangle className="mt-0.5 size-4 shrink-0" />执行结果未知。请等待后台操作结束，并重新读取系统状态后再继续。</div> : null}
+              {resultUnknown ? (
+                <Alert variant="warning">
+                  执行结果未知。请等待后台操作结束，并重新读取系统状态后再继续。
+                </Alert>
+              ) : null}
             </div>
           )}
         </div>

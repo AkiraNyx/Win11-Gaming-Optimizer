@@ -38,12 +38,8 @@ function Get-RegistryValue {
     catch { return $null }
 }
 
-function Test-AllowedRegistryRestoreTarget {
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Name)
-
-    if ($Name -notmatch '^[^\\/\x00-\x1f]{1,255}$') { return $false }
-
-    $exactTargets = @{
+function Get-OptimizerRegistryTargets {
+    return @{
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization" = @("DODownloadMode")
         "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings" = @("DeferQualityUpdatesInDays","DeferFeatureUpdatesInDays","PauseQualityUpdatesStartTime","PauseFeatureUpdatesStartTime")
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate" = @("ExcludeWUDriversInQualityUpdate")
@@ -81,19 +77,41 @@ function Test-AllowedRegistryRestoreTarget {
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" = @("SubscribedContent-338389Enabled","SystemPaneSuggestionsEnabled")
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications" = @("GlobalUserDisabled")
     }
-    foreach ($targetPath in $exactTargets.Keys) {
-        if ($Path.Equals($targetPath, [StringComparison]::OrdinalIgnoreCase)) {
-            return @($exactTargets[$targetPath]) -contains $Name
-        }
+}
+
+function Get-OptimizerGpuPolicy {
+    param([Parameter(Mandatory = $true)][ValidateSet("NVIDIA","AMD")][string]$Vendor)
+
+    if ($Vendor -eq "NVIDIA") {
+        return [ordered]@{ PerfLevelSrc = 8738; PowerMizerEnable = 1; PowerMizerLevel = 1; PowerMizerLevelAC = 1; EnableUlps = 0 }
     }
+    return [ordered]@{ GpuWorkload = 2; EnableUlps = 0 }
+}
+
+function Test-AllowedRegistryRestoreTarget {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Name)
+
+    if ($Name -notmatch '^[^\\/\x00-\x1f]{1,255}$') { return $false }
+
+    $targets = Get-OptimizerRegistryTargets
+    if ($targets.ContainsKey($Path)) { return $targets[$Path] -contains $Name }
 
     if ($Path -match '^HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$') {
         return @("TcpAckFrequency","TCPNoDelay") -contains $Name
     }
     if ($Path -match '^HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\\{4d36e968-e325-11ce-bfc1-08002be10318\}\\\d{4}$') {
-        return @("PerfLevelSrc","PowerMizerEnable","PowerMizerLevel","PowerMizerLevelAC","EnableUlps","GpuWorkload") -contains $Name
+        return (Get-OptimizerGpuPolicy NVIDIA).Contains($Name) -or (Get-OptimizerGpuPolicy AMD).Contains($Name)
     }
     return $false
+}
+
+function ConvertTo-SignedRegistryDword {
+    param($Value)
+
+    $integer = [long]$Value
+    if ($integer -lt [int]::MinValue -or $integer -gt [uint32]::MaxValue) { throw "Registry DWORD value is out of range" }
+    if ($integer -gt [int]::MaxValue) { $integer -= 4294967296L }
+    return [int]$integer
 }
 
 function Set-RegistryValue {
@@ -106,7 +124,9 @@ function Set-RegistryValue {
         [string]$Description = ""
     )
 
+    if ($Type -eq "DWord") { $Value = ConvertTo-SignedRegistryDword -Value $Value }
     $original = Get-RegistryValueState -Path $Path -Name $Name
+    if (Test-RegistryValueMatch $original $true $Type $Value) { return $false }
     $metadata = [PSCustomObject]@{
         Path = $Path
         Name = $Name
@@ -117,6 +137,9 @@ function Set-RegistryValue {
     $changeId = Add-RegistryChangeRecord -Path $Path -Name $Name -OriginalValue $original.Value -NewValue $Value -OriginalExists $original.ValueExists -Description $Description -Metadata $metadata
 
     try {
+        if (!(Test-RegistryValueMatch (Get-RegistryValueState $Path $Name) $original.ValueExists $original.Type $original.Value)) {
+            throw "Registry value changed during journal write"
+        }
         if (-not $original.KeyExists) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }
         New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
         $written = Get-RegistryValueState -Path $Path -Name $Name
@@ -155,6 +178,9 @@ function Remove-RegistryValue {
     }
     $changeId = Add-RegistryChangeRecord -Path $Path -Name $Name -OriginalValue $original.Value -NewValue $null -OriginalExists $true -Description $Description -Metadata $metadata
     try {
+        if (!(Test-RegistryValueMatch (Get-RegistryValueState $Path $Name) $true $original.Type $original.Value)) {
+            throw "Registry value changed during journal write"
+        }
         Remove-ItemProperty -Path $Path -Name $Name -Force -ErrorAction Stop
         if ((Get-RegistryValueState -Path $Path -Name $Name).ValueExists) {
             throw "Registry value verification failed after delete: $Path\$Name"
@@ -179,34 +205,53 @@ function Export-Changes {
 function Get-Changes { return @(Get-TrackedRegistryChanges) }
 function Get-ChangesCount { return @(Get-TrackedRegistryChanges).Count }
 
+function Test-RegistryValueMatch {
+    param($State, [bool]$Exists, [string]$Type, $Value)
+
+    if ($State.ValueExists -ne $Exists) { return $false }
+    if (-not $Exists) { return $true }
+    if ($State.Type -ne $Type -or $null -eq $Value) { return $false }
+    if ($Type -eq "DWord") { $Value = ConvertTo-SignedRegistryDword $Value }
+    return (ConvertTo-Json -InputObject $State.Value -Compress) -ceq (ConvertTo-Json -InputObject $Value -Compress)
+}
+
 function Restore-RegistryChangeRecord {
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)]$Change)
+    param([Parameter(Mandatory = $true)]$Change, [switch]$BackupSnapshot)
 
     $path = [string]$Change.Metadata.Path
     $name = [string]$Change.Metadata.Name
     if (-not (Test-AllowedRegistryRestoreTarget -Path $path -Name $name)) {
         throw "Registry target is not allowlisted: $path\$name"
     }
+    # Previous builds journaled unchanged flags alongside real changes.
+    if (!$BackupSnapshot -and $Change.OriginalExists -and $Change.Metadata.NewType -and
+        (Test-RegistryValueMatch @{ ValueExists = $true; Type = $Change.Metadata.OriginalType; Value = $Change.OriginalValue } $true $Change.Metadata.NewType $Change.NewValue)) { return }
+    $current = Get-RegistryValueState -Path $path -Name $name
+    if (Test-RegistryValueMatch $current $Change.OriginalExists $Change.Metadata.OriginalType $Change.OriginalValue) { return }
+    if (-not $BackupSnapshot) {
+        $appliedType = [string]$Change.Metadata.NewType
+        if (-not $appliedType -or -not (Test-RegistryValueMatch $current ($appliedType -ne "Removed") $appliedType $Change.NewValue)) {
+            throw "Restore conflict: registry value no longer matches the applied state: $path\$name"
+        }
+    }
 
     if ([bool]$Change.OriginalExists) {
-        if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
         $type = [string]$Change.Metadata.OriginalType
         if (@("DWord","QWord","String","ExpandString","MultiString","Binary") -notcontains $type) {
             throw "Unsupported original registry type: $type"
         }
-        New-ItemProperty -Path $path -Name $name -Value $Change.OriginalValue -PropertyType $type -Force -ErrorAction Stop | Out-Null
+        $originalValue = $Change.OriginalValue
+        if ($type -eq "DWord") { $originalValue = ConvertTo-SignedRegistryDword -Value $originalValue }
+        if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -Path $path -Name $name -Value $originalValue -PropertyType $type -Force -ErrorAction Stop | Out-Null
         $restoredState = Get-RegistryValueState -Path $path -Name $name
-        if (-not $restoredState.ValueExists -or $restoredState.Type -ne $type -or
-            (ConvertTo-Json $restoredState.Value -Compress) -ne (ConvertTo-Json $Change.OriginalValue -Compress)) {
+        if (-not (Test-RegistryValueMatch $restoredState $true $type $originalValue)) {
             throw "Registry value verification failed after restore: $path\$name"
         }
     } else {
         if (Test-Path -LiteralPath $path) {
-            $currentState = Get-RegistryValueState -Path $path -Name $name
-            if ($currentState.ValueExists) {
-                Remove-ItemProperty -Path $path -Name $name -Force -ErrorAction Stop
-            }
+            Remove-ItemProperty -Path $path -Name $name -Force -ErrorAction Stop
             if (-not [bool]$Change.Metadata.OriginalKeyExists) {
                 $key = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
                 if ($key -and @($key.GetValueNames()).Count -eq 0 -and @($key.GetSubKeyNames()).Count -eq 0) {
@@ -229,4 +274,4 @@ function Restore-RegistryChanges {
     }
 }
 
-Export-ModuleMember -Function Initialize-RegistryTracker, Get-RegistryValue, Set-RegistryValue, Remove-RegistryValue, Export-Changes, Get-Changes, Get-ChangesCount, Restore-RegistryChangeRecord, Restore-RegistryChanges, Register-OptimizationChange, Set-OptimizationChangeResult
+Export-ModuleMember -Function Get-OptimizerRegistryTargets, Get-OptimizerGpuPolicy, Get-RegistryValueState, Initialize-RegistryTracker, Get-RegistryValue, Set-RegistryValue, Remove-RegistryValue, Export-Changes, Get-Changes, Get-ChangesCount, Restore-RegistryChangeRecord, Restore-RegistryChanges, Register-OptimizationChange, Set-OptimizationChangeResult

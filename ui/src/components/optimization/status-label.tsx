@@ -21,7 +21,9 @@ export function StatusLabel({ item, target, commandSelected, systemStatus }: Sta
   if (systemStatus?.applicable === false) {
     label = "不适用";
   } else if (systemStatus?.stateConsistent === false) {
-    label = "状态不一致";
+    label = systemStatus.repairSelected || commandSelected ? "待修复"
+      : item.control === "command" && systemStatus.repairable ? "部分应用"
+        : systemStatus.repairable ? "状态不一致，已跳过" : "状态不一致";
     tone = "bg-destructive/10 text-destructive border-destructive/20";
   } else if (item.control === "diagnostic") {
     label = systemStatus?.available ? "只读状态" : "状态未知";

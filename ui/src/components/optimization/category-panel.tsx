@@ -17,6 +17,7 @@ interface CategoryPanelProps {
   config: PresetConfig;
   onTargetChange: (categoryId: string, itemId: string, target: TargetValue) => void;
   onCommandChange: (categoryId: string, itemId: string, execute: boolean) => void;
+  onToggleRepair: (key: string) => void;
   onSyncCurrent: (categoryId: string) => void;
   systemStatus?: SystemStatus;
   disabled?: boolean;
@@ -28,6 +29,7 @@ export function CategoryPanel({
   config,
   onTargetChange,
   onCommandChange,
+  onToggleRepair,
   onSyncCurrent,
   systemStatus,
   disabled = false,
@@ -102,6 +104,7 @@ export function CategoryPanel({
                 commandSelected={getCommandExecution(config, category.id, item.id)}
                 onTargetChange={(target) => onTargetChange(category.id, item.id, target)}
                 onCommandChange={(execute) => onCommandChange(category.id, item.id, execute)}
+                onToggleRepair={() => onToggleRepair(`${category.id}.${item.id}`)}
                 systemStatus={systemStatus?.[category.id]?.[item.id]}
                 disabled={disabled}
                 getDependencyBlock={(target) => getFastStartupDependencyBlock(

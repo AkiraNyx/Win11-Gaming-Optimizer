@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { apiFetch } from "@/lib/api";
-import type { ItemStatus, SystemStatus } from "@/types/system-status";
+import type { SystemStatus } from "@/types/system-status";
 
 export type { ItemStatus, SystemStatus } from "@/types/system-status";
 
@@ -30,7 +30,7 @@ export function useSystemStatus(): UseSystemStatusResult {
     setLoading(true);
 
     try {
-      const response = await apiFetch("/api/status/all", { signal: controller.signal });
+      const response = await apiFetch("/api/status/all", { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(70_000)]) });
       if (!response.ok) throw new Error("API unavailable");
       const data = await response.json() as SystemStatus;
       if (requestId !== requestIdRef.current) return null;
@@ -53,12 +53,4 @@ export function useSystemStatus(): UseSystemStatusResult {
   }, [fetchStatus]);
 
   return { status, loading, error, refresh: fetchStatus };
-}
-
-export function getItemSystemStatus(
-  status: SystemStatus,
-  categoryId: string,
-  itemId: string,
-): ItemStatus | null {
-  return status[categoryId]?.[itemId] ?? null;
 }

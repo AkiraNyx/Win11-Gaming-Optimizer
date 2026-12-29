@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert } from "@/components/ui/alert";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter, DialogClose } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Check, Download } from "lucide-react";
@@ -53,7 +54,7 @@ export function ExportDialog({ open, onOpenChange, jsonContent, onReturnFocus }:
         <div className="max-h-80 overflow-auto rounded-md border bg-muted/50 p-3">
           <pre className="text-xs font-mono text-muted-foreground whitespace-pre-wrap break-all">{jsonContent}</pre>
         </div>
-        {copyError ? <p role="alert" className="text-xs text-destructive">无法访问剪贴板，请下载 JSON 文件。</p> : null}
+        {copyError ? <Alert variant="destructive">无法访问剪贴板，请下载 JSON 文件。</Alert> : null}
         <DialogFooter className="gap-2">
           <DialogClose asChild><Button variant="outline">关闭</Button></DialogClose>
           <Button variant="outline" onClick={() => { void handleCopy(); }}>{copied ? <><Check className="size-4" />已复制</> : "复制到剪贴板"}</Button>

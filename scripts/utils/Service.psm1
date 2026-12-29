@@ -62,10 +62,15 @@ function Set-ServiceStartup {
     if (-not $service) { return @{ Success = $false; Message = "Service not found: $ServiceName" } }
     $originalStartup = Get-ServiceStartupMode -Service $service
     if ($originalStartup -eq $StartupType) { return @{ Success = $true; Message = "Already $StartupType" } }
+    $originalState = [string]$service.Status
+    if (@("Automatic","AutomaticDelayedStart","Manual","Disabled") -notcontains $originalStartup -or
+        @("Running", "Stopped") -notcontains $originalState) {
+        return @{ Success = $false; Message = "Cannot safely record baseline for ${ServiceName}: startup $originalStartup, state $originalState" }
+    }
 
     $metadata = [PSCustomObject]@{
         DisplayName = $service.DisplayName
-        OriginalState = $service.Status.ToString()
+        OriginalState = $originalState
     }
     $changeId = Add-ServiceChangeRecord -ServiceName $ServiceName -OriginalValue $originalStartup -NewValue $StartupType -Description $Description -Metadata $metadata
     try {
@@ -98,10 +103,7 @@ function Export-ServiceChanges {
     $manifest.Operations = @()
     $manifest.OperationCount = 0
     $manifest.ChangeCount = @($manifest.ServiceChanges).Count
-    $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutputPath))
-    if (-not (Test-Path -LiteralPath $directory)) { New-Item -Path $directory -ItemType Directory -Force -ErrorAction Stop | Out-Null }
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText([IO.Path]::GetFullPath($OutputPath), ($manifest | ConvertTo-Json -Depth 8), $encoding)
+    Write-AtomicJsonFile -Path $OutputPath -Value $manifest -Depth 8
     return [IO.Path]::GetFullPath($OutputPath)
 }
 
@@ -115,17 +117,48 @@ function Restore-ServiceChangeRecord {
     if (@("Automatic","AutomaticDelayedStart","Manual","Disabled") -notcontains $startupType) {
         throw "Unsupported startup type: $startupType"
     }
+    if ($null -ne $Change.PSObject.Properties["NewValue"]) {
+        # Set-ServiceStartup only changes startup mode. Runtime state belongs to the user or SCM.
+        $current = Get-ServiceStartupMode -Service (Get-Service -Name $serviceName -ErrorAction Stop)
+        if ($current -eq $startupType) { return }
+        if ($current -ne [string]$Change.NewValue) {
+            throw "Restore conflict: startup mode of $serviceName no longer matches the applied state"
+        }
+        Set-ServiceStartupMode -ServiceName $serviceName -StartupType $startupType
+        if ((Get-ServiceStartupMode -Service (Get-Service -Name $serviceName -ErrorAction Stop)) -ne $startupType) {
+            throw "Service startup type verification failed: $serviceName"
+        }
+        return
+    }
     $originalState = [string]$Change.Metadata.OriginalState
-    if (@("Running", "Stopped") -notcontains $originalState) {
+    $legacyTransientState = @("StartPending", "StopPending", "PausePending", "ContinuePending", "Paused") -contains $originalState
+    if (@("Running", "Stopped") -notcontains $originalState -and -not $legacyTransientState) {
         throw "Unsupported original service state: $originalState"
     }
-    Set-ServiceStartupMode -ServiceName $serviceName -StartupType $startupType
-    if ($originalState -eq "Running") {
-        Start-Service -Name $serviceName -ErrorAction Stop
-    } else {
+    if ($legacyTransientState) {
+        Set-ServiceStartupMode -ServiceName $serviceName -StartupType $startupType
+        Write-Warning "Restored $serviceName startup type only; a legacy service record saved the runtime state $originalState"
+    } elseif ($originalState -eq "Running" -and $startupType -eq "Disabled") {
         $service = Get-Service -Name $serviceName -ErrorAction Stop
-        if ($service.Status -ne "Stopped") {
-            Stop-Service -Name $serviceName -Force -ErrorAction Stop
+        try {
+            if ($service.Status -ne "Running") {
+                if ((Get-ServiceStartupMode -Service $service) -eq "Disabled") {
+                    Set-ServiceStartupMode -ServiceName $serviceName -StartupType "Manual"
+                }
+                Start-Service -Name $serviceName -ErrorAction Stop
+            }
+        } finally {
+            Set-ServiceStartupMode -ServiceName $serviceName -StartupType "Disabled"
+        }
+    } else {
+        Set-ServiceStartupMode -ServiceName $serviceName -StartupType $startupType
+        if ($originalState -eq "Running") {
+            Start-Service -Name $serviceName -ErrorAction Stop
+        } else {
+            $service = Get-Service -Name $serviceName -ErrorAction Stop
+            if ($service.Status -ne "Stopped") {
+                Stop-Service -Name $serviceName -ErrorAction Stop
+            }
         }
     }
 
@@ -134,7 +167,7 @@ function Restore-ServiceChangeRecord {
     if ($restoredStartupType -ne $startupType) {
         throw "Service startup type verification failed: expected $startupType, found $restoredStartupType"
     }
-    if ([string]$restoredService.Status -ne $originalState) {
+    if (-not $legacyTransientState -and [string]$restoredService.Status -ne $originalState) {
         throw "Service state verification failed: expected $originalState, found $($restoredService.Status)"
     }
 }

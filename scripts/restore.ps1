@@ -48,26 +48,22 @@ function Resolve-OptimizerOutputPath {
 
 function Get-LatestChangeManifestPath {
     if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) { return $null }
-    $candidates = foreach ($file in @(Get-ChildItem -LiteralPath $outputDirectory -File -Filter "changes_*.json" -ErrorAction SilentlyContinue | Where-Object {
+    $candidates = foreach ($file in @(Get-ChildItem -LiteralPath $outputDirectory -File -Filter "changes_*.json" -ErrorAction Stop | Where-Object {
         $_.Name -match '^changes_\d{8}_\d{6}(?:_[0-9a-f]{8})?\.json$'
     })) {
         try {
-            $manifest = Read-OptimizationChangeManifest -Path $file.FullName
+            $manifest = Read-OptimizationChangeManifest -Path $file.FullName -SkipOtherUsers
+            if (-not $manifest) { continue }
+            $restoreState = Get-OptimizationManifestRestoreState -Manifest $manifest
+            if ($restoreState.State -eq "Inconsistent") {
+                throw "The session is marked Restored, but $($restoreState.UnrestoredCount) record(s) still require review"
+            }
         } catch {
-            Write-LogEntry "Ignoring invalid change manifest $($file.FullName): $($_.Exception.Message)" -Level "WARN"
-            continue
-        }
-        $restoreState = Get-OptimizationManifestRestoreState -Manifest $manifest
-        if ($restoreState.State -eq "Inconsistent") {
-            throw "The change manifest is inconsistent: its session is marked Restored, but $($restoreState.UnrestoredCount) record(s) still require review. Select a verified restore source explicitly: $($file.FullName)"
+            throw "Automatic restore stopped before making changes because a change manifest could not be validated: $($file.FullName): $($_.Exception.Message). Select a verified restore source explicitly."
         }
         if ($restoreState.State -eq "Restored") { continue }
         if ($restoreState.UnrestoredCount -eq 0) { continue }
-        try {
-            [PSCustomObject]@{ Path = $file.FullName; CreatedAt = [DateTime]$manifest.CreatedAt }
-        } catch {
-            Write-LogEntry "Ignoring change manifest with invalid creation time $($file.FullName): $($_.Exception.Message)" -Level "WARN"
-        }
+        [PSCustomObject]@{ Path = $file.FullName; CreatedAt = $restoreState.CreatedAt }
     }
     return $candidates | Sort-Object CreatedAt -Descending | Select-Object -First 1 -ExpandProperty Path
 }
@@ -77,7 +73,12 @@ function Get-LatestBackupManifestPath {
     return Get-ChildItem -LiteralPath $outputDirectory -Directory -Filter "backup_*" -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTimeUtc -Descending |
         ForEach-Object { Join-Path $_.FullName "backup_manifest.json" } |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Where-Object {
+            if (Test-Path -LiteralPath $_ -PathType Leaf) {
+                Assert-TrustedBackupStorage -BackupPath $_ | Out-Null
+                $null -ne (Read-OptimizationBackupManifest -BackupPath $_ -SkipOtherUsers)
+            }
+        } |
         Select-Object -First 1
 }
 
@@ -166,8 +167,8 @@ try {
         exit 0
     }
 
-    if ($ChangesJsonPath -or (-not $BackupPath -and (Get-LatestChangeManifestPath))) {
-        $selectedChanges = if ($ChangesJsonPath) { $ChangesJsonPath } else { Get-LatestChangeManifestPath }
+    $selectedChanges = if ($ChangesJsonPath) { $ChangesJsonPath } elseif (-not $BackupPath) { Get-LatestChangeManifestPath }
+    if ($selectedChanges) {
         $selectedChanges = Resolve-OptimizerOutputPath -Path $selectedChanges -PathType Leaf
         $selectedManifest = Read-OptimizationChangeManifest -Path $selectedChanges
         Assert-ChangeManifestRestorable -Manifest $selectedManifest -Path $selectedChanges

@@ -534,7 +534,7 @@ test("window state snapshots and close protection require the trusted main rende
   assert.equal(quitPrevented, true);
   assert.equal(run.serverCloseCalls, 0);
 
-  setBlocked(trusted, false);
+  window.webContents.emit("render-process-gone");
   options.backendBusy = true;
   window.close();
   assert.equal(window.isDestroyed(), false);

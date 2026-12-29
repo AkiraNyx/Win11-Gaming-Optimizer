@@ -43,6 +43,19 @@ try {
     [IO.Directory]::CreateDirectory($backupDirectory) | Out-Null
 
     $backupModule = Get-Module Backup
+    & $backupModule {
+        function Get-RegistryValueState {
+            param($Path,$Name)
+            $present = $Name -eq 'EnableAeroPeek'
+            [pscustomobject]@{ ValueExists = $present; KeyExists = $present; Type = if ($present) { "DWord" }; Value = if ($present) { 0 } }
+        }
+        $snapshots = @(Get-UnexportedRegistrySnapshots @([pscustomobject]@{RegistryPath="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer"}))
+        foreach ($name in 'DisableStartupSound','EnableAeroPeek','TurnOffWindowsCopilot','DisableNotificationCenter','NoAutoUpdate') {
+            $item = @($snapshots | Where-Object { $_.Metadata.Name -eq $name })
+            if ($item.Count -ne 1 -or $item[0].OriginalExists -ne ($name -eq 'EnableAeroPeek')) { throw "Incomplete backup for $name" }
+        }
+        if ($snapshots.Metadata.Name -contains 'VisualFXSetting') { throw "An exported registry subkey was backed up twice" }
+    }
     $inventory = @(& $backupModule { param($Path) Get-RegistryValueInventory -RegistryPath $Path } $registryPath)
     Invoke-CheckedNativeCommand -FilePath "reg.exe" -ArgumentList @("export", $nativeRegistryPath, $registryFile, "/y") | Out-Null
 
@@ -51,6 +64,7 @@ try {
         Tool = "Win11Optimizer"
         Kind = "PreApplyBackup"
         BackupId = "backup_registry_inventory"
+        UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         RegistryExports = @([PSCustomObject]@{
             RegistryPath = $registryPath
             File = "registry_01.reg"
@@ -175,6 +189,7 @@ try {
         Tool = "Win11Optimizer"
         Kind = "PreApplyBackup"
         BackupId = "backup_gpu_value_snapshots"
+        UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         RegistryExports = @()
         RegistryValueSnapshots = @($gpuSnapshots)
         ServicesSnapshot = $null
@@ -186,10 +201,21 @@ try {
         (New-Object Text.UTF8Encoding($false))
     )
     $snapshotRestoreCalls = [System.Collections.ArrayList]::new()
+    $foreignManifest = $snapshotManifest.PSObject.Copy()
+    $foreignManifest.UserSid = "S-1-5-21-1111-2222-3333-4444"
+    $foreignPath = Join-Path $snapshotBackupDirectory "foreign_manifest.json"
+    [IO.File]::WriteAllText($foreignPath, ($foreignManifest | ConvertTo-Json -Depth 8))
+    $foreignError = try { Read-OptimizationBackupManifest -BackupPath $foreignPath } catch { $_.Exception.Message }
+    Assert-Match $foreignError "ownership" "Full backups must reject a different Windows account"
+    $foreignManifest.PSObject.Properties.Remove("UserSid")
+    [IO.File]::WriteAllText($foreignPath, ($foreignManifest | ConvertTo-Json -Depth 8))
+    $legacyError = try { Read-OptimizationBackupManifest -BackupPath $foreignPath } catch { $_.Exception.Message }
+    Assert-Match $legacyError "ownership" "A legacy backup targeting HKCU cannot be replayed without an account"
     $snapshotRestoreResult = & $backupModule {
         param($BackupPath, $Calls)
         function Restore-RegistryChangeRecord {
-            param($Change)
+            param($Change, [switch]$BackupSnapshot)
+            if (-not $BackupSnapshot) { throw "Backup restore must mark snapshots explicitly" }
             $Calls.Add("$($Change.Metadata.Path)|$($Change.Metadata.Name)") | Out-Null
         }
         function Assert-TrustedBackupStorage { return $true }
@@ -220,6 +246,29 @@ try {
         try { Assert-TrustedBackupStorage -BackupPath $Directory } finally { Remove-Item Function:\Get-Acl -Force -ErrorAction SilentlyContinue }
     } $backupDirectory
     Assert-Equal $trustedStorage $true "An administrator-owned backup directory with only trusted write access must pass storage validation"
+
+    $ownerRightsResults = & $backupModule {
+        param($Directory)
+        $ownerRights = [PSCustomObject]@{
+            IdentityReference = "S-1-3-4"
+            AccessControlType = "Allow"
+            FileSystemRights = [Security.AccessControl.FileSystemRights]::ReadPermissions
+            PropagationFlags = [Security.AccessControl.PropagationFlags]::None
+        }
+        function Get-Acl {
+            param([string]$LiteralPath)
+            [PSCustomObject]@{ Owner = "S-1-5-21-1-1-1-1001"; Access = @($ownerRights) }
+        }
+        Assert-TrustedBackupStorage -BackupPath $Directory
+        $ownerRights.PropagationFlags = [Security.AccessControl.PropagationFlags]::InheritOnly
+        try { Assert-TrustedBackupStorage -BackupPath $Directory } catch { $_.Exception.Message }
+        $ownerRights.PropagationFlags = [Security.AccessControl.PropagationFlags]::None
+        $ownerRights.FileSystemRights = [Security.AccessControl.FileSystemRights]::ChangePermissions
+        try { Assert-TrustedBackupStorage -BackupPath $Directory } catch { $_.Exception.Message }
+    } $backupDirectory
+    Assert-Equal $ownerRightsResults[0] $true "Effective, read-only OWNER RIGHTS can protect a current-user-owned backup"
+    Assert-Match $ownerRightsResults[1] "trusted system principal" "An inherit-only OWNER RIGHTS rule does not protect its own directory"
+    Assert-Match $ownerRightsResults[2] "trusted system principal|untrusted principal" "A writable OWNER RIGHTS rule cannot establish trusted ownership"
 
     $untrustedStorageError = & $backupModule {
         param($Directory)

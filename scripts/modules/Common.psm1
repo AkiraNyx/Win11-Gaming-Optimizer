@@ -49,7 +49,7 @@ $Script:EnumTargets = @{
     "serviceOptimization.*" = @("automatic", "automaticDelayed", "manual", "disabled")
     "powerManagement.ultimatePerformancePlan" = @("ultimatePerformance", "balanced")
     "powerManagement.disablePcieLpm" = @(0, 1, 2)
-    "powerManagement.aggressiveBoost" = @(0, 1, 2, 3, 4)
+    "powerManagement.aggressiveBoost" = @(0, 1, 2, 3, 4, 5, 6)
     "storageOptimization.optimizePagefile" = @("systemManaged", "custom", "disabled")
     "ssdOptimization.disablePrefetch" = @("systemDefault", "enabled", "disabled", "custom")
     "memoryOptimization.disableCrashDump" = @("systemDefault", 0, 1, 2, 3, 7)
@@ -188,7 +188,7 @@ function Assert-OptimizationConfig {
             }
             if ($Script:DiagnosticItems -contains $qualifiedName) {
                 Assert-ExactPropertyNames -Object $item -Expected @("diagnostic") -Location $location
-                if ($item.diagnostic -ne $true) { throw "$location.diagnostic must be true" }
+                if ($item.diagnostic -isnot [bool] -or !$item.diagnostic) { throw "$location.diagnostic must be true" }
                 continue
             }
 
@@ -196,8 +196,8 @@ function Assert-OptimizationConfig {
             $target = $item.target
             $range = $Script:IntegerTargetRanges[$qualifiedName]
             if ($range) {
-                if (Test-OptimizationTargetPreserveOnly -Category $categoryName -ItemName $itemName -Target $target) { continue }
-                if ($target -eq "systemDefault") {
+                if ($target -is [string] -and $Script:PreserveOnlyTargets[$qualifiedName] -ccontains $target) { continue }
+                if ($target -is [string] -and $target -ceq "systemDefault") {
                     if ($Script:SystemDefaultIntegerTargets -notcontains $qualifiedName) {
                         throw "$location.target does not support systemDefault"
                     }
@@ -311,21 +311,6 @@ function Complete-TrackedOperation {
     catch { throw "System change succeeded, but its journal status could not be saved; no further changes are safe: $($_.Exception.Message)" }
 }
 
-function Get-BcdElementSnapshot {
-    param(
-        [Parameter(Mandatory = $true)][ValidateSet("{current}", "{bootmgr}")][string]$Identifier,
-        [Parameter(Mandatory = $true)][string]$Element
-    )
-
-    $result = Invoke-CheckedNativeCommand -FilePath "bcdedit.exe" -ArgumentList @("/enum", $Identifier)
-    foreach ($line in @($result.Output)) {
-        if ($line.ToString() -match "^\s*$([regex]::Escape($Element))\s+(.+?)\s*$") {
-            return [PSCustomObject]@{ Exists = $true; Value = $Matches[1] }
-        }
-    }
-    return [PSCustomObject]@{ Exists = $false; Value = $null }
-}
-
 function Set-TrackedBcdElement {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("{current}", "{bootmgr}")][string]$Identifier,
@@ -366,30 +351,6 @@ function Remove-TrackedBcdElement {
     return $true
 }
 
-function Get-ActivePowerSchemeGuid {
-    $result = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/getactivescheme")
-    $guid = Get-GuidFromText -InputObject $result.Output
-    if (-not $guid) { throw "Unable to determine the active power scheme" }
-    return $guid
-}
-
-function Get-PowerSettingSnapshot {
-    param(
-        [Parameter(Mandatory = $true)][string]$SchemeGuid,
-        [Parameter(Mandatory = $true)][string]$Subgroup,
-        [Parameter(Mandatory = $true)][string]$Setting
-    )
-
-    $result = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/qh", $SchemeGuid, $Subgroup, $Setting)
-    $text = (@($result.Output) | ForEach-Object { $_.ToString() }) -join "`n"
-    $matches = [regex]::Matches($text, '(?i)0x([0-9a-f]{8})')
-    if ($matches.Count -lt 2) { throw "Unable to read power setting $Setting" }
-    return [PSCustomObject]@{
-        AC = [Convert]::ToUInt32($matches[$matches.Count - 2].Groups[1].Value, 16)
-        DC = [Convert]::ToUInt32($matches[$matches.Count - 1].Groups[1].Value, 16)
-    }
-}
-
 function Set-TrackedPowerSetting {
     param(
         [Parameter(Mandatory = $true)][string]$Subgroup,
@@ -406,10 +367,12 @@ function Set-TrackedPowerSetting {
     $metadata = @{ SchemeGuid = $schemeGuid; SubgroupGuid = $Subgroup; SettingGuid = $Setting }
     $changeId = Register-OptimizationChange -Kind "PowerSetting" -Target "$schemeGuid|$Setting" -OriginalValue $original -NewValue $newValue -Description $Description -Metadata $metadata
     Complete-TrackedOperation -ChangeId $changeId -Action {
+        if ((Get-ActivePowerSchemeGuid) -ne $schemeGuid) { throw "Active power scheme changed before writing $Setting" }
         Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setacvalueindex", $schemeGuid, $Subgroup, $Setting, [string]$Value) | Out-Null
         if ($IncludeDc) {
             Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setdcvalueindex", $schemeGuid, $Subgroup, $Setting, [string]$Value) | Out-Null
         }
+        if ((Get-ActivePowerSchemeGuid) -ne $schemeGuid) { throw "Active power scheme changed while writing $Setting" }
         Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setactive", $schemeGuid) | Out-Null
         $updated = Get-PowerSettingSnapshot -SchemeGuid $schemeGuid -Subgroup $Subgroup -Setting $Setting
         if ($updated.AC -ne $Value -or ($IncludeDc -and $updated.DC -ne $Value)) {

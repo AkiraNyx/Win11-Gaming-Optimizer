@@ -3,6 +3,7 @@
 import { useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Circle, LockKeyhole, Play, RotateCcw, Search } from "lucide-react";
 import { Select } from "@arinox/react";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -22,6 +23,7 @@ interface OptimizationItemProps {
   commandSelected?: boolean;
   onTargetChange: (target: TargetValue) => void;
   onCommandChange: (execute: boolean) => void;
+  onToggleRepair: () => void;
   systemStatus?: ItemStatus | null;
   disabled?: boolean;
   getDependencyBlock?: (target: TargetValue) => TargetDependencyBlock | undefined;
@@ -37,6 +39,7 @@ export function OptimizationItemRow({
   commandSelected = false,
   onTargetChange,
   onCommandChange,
+  onToggleRepair,
   systemStatus,
   disabled = false,
   getDependencyBlock,
@@ -67,7 +70,8 @@ export function OptimizationItemRow({
 
   const notApplicable = systemStatus?.applicable === false;
   const requiresAllowedTarget = item.control === "switch" || item.control === "select";
-  const unavailable = !notApplicable && (
+  const repairable = systemStatus?.available && !notApplicable && systemStatus.repairable && systemStatus.stateConsistent === false;
+  const unavailable = !repairable && !notApplicable && (
     !systemStatus?.available
     || systemStatus.stateConsistent === false
     || systemStatus.currentValue === null
@@ -231,6 +235,11 @@ export function OptimizationItemRow({
             </Select>
           ) : null}
 
+          {repairable && item.control !== "command" && (
+            <Button variant="outline" size="sm" disabled={disabled} onClick={onToggleRepair} aria-pressed={!!systemStatus.repairSelected}>
+              {systemStatus.repairSelected ? "取消修复" : "按目标修复"}
+            </Button>
+          )}
           {item.control === "command" ? (
             <Button
               size="sm"
@@ -249,21 +258,15 @@ export function OptimizationItemRow({
           ) : null}
 
           {dependencyBlock ? (
-            <p
+            <Alert
               id={dependencyHelpId}
-              className={cn(
-                "flex max-w-64 items-start gap-1.5 text-left text-xs leading-relaxed",
-                dependencyBlock.conflict
-                  ? "text-destructive"
-                  : "text-amber-700 dark:text-amber-300",
-              )}
+              className="optimizer-row-notice max-w-64"
+              variant={dependencyBlock.conflict ? "destructive" : "warning"}
               role={dependencyBlock.conflict ? "alert" : "status"}
+              icon={dependencyBlock.conflict ? <AlertTriangle /> : <LockKeyhole />}
             >
-              {dependencyBlock.conflict
-                ? <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                : <LockKeyhole className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />}
-              <span>{dependencyBlock.message}</span>
-            </p>
+              {dependencyBlock.message}
+            </Alert>
           ) : null}
         </div>
       </div>

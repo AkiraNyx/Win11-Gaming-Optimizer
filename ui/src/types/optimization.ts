@@ -75,10 +75,3 @@ export interface PreOptimizeSnapshot {
   hardware?: Partial<HardwareInfo>;
   config: PresetConfig;
 }
-
-export interface SnapshotMeta {
-  timestamp: string;
-  preset: PresetLevel;
-  hardwareSummary?: string;
-  fileName: string;
-}
