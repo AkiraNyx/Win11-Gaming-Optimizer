@@ -541,6 +541,42 @@ try {
     Assert-Equal $pagefileState.Settings.Count 0 "Page file restore must remove settings that were not present in the original snapshot"
     Assert-Equal (($pagefileRemoveCalls.ToArray()) -join ",") "C:\pagefile.sys" "Page file restore must reconcile the current setting set"
 
+    # Disabling automatic management can stop between switching modes and removing the last file.
+    & $changeTrackingModule {
+        $saved = @(
+            [pscustomobject]@{ Name='C:\pagefile.sys'; InitialSize=1024; MaximumSize=2048 },
+            [pscustomobject]@{ Name='D:\pagefile.sys'; InitialSize=2048; MaximumSize=4096 }
+        )
+        $machine = @{ Auto=$false; Files=@($saved[1].PSObject.Copy()); Writes=0 }
+        function Get-CimInstance {
+            param($Class)
+            if ($Class -eq 'Win32_ComputerSystem') { return @{ AutomaticManagedPagefile=$machine.Auto } }
+            return $machine.Files
+        }
+        function Set-CimInstance {
+            param($Property)
+            if ($Property.AutomaticManagedPagefile -ne $true) { throw 'Unexpected page file edit' }
+            $machine.Auto = $true
+            $machine.Writes++
+        }
+        function Remove-CimInstance { throw 'Unexpected page file removal' }
+        function New-CimInstance { throw 'Unexpected page file creation' }
+        foreach ($status in 'Applied','Pending','Failed') {
+            $machine.Auto = $false
+            $op = [pscustomobject]@{Kind='PageFileConfiguration'; Status=$status; NewValue='disabled'
+                OriginalValue=@{AutomaticManagedPagefile=$true; Settings=$saved} }
+            $before = $machine.Writes
+            if ($status -ne 'Applied') { $machine.Files[0].MaximumSize++ }
+            $conflict = try { Invoke-OperationRestore $op } catch { $_.Exception.Message }
+            if ($conflict -notmatch 'conflict' -or $machine.Writes -ne $before) { throw 'Later page file changes must be preserved' }
+            if ($status -eq 'Applied') { continue }
+            $machine.Files[0].MaximumSize--
+            Invoke-OperationRestore $op
+            Invoke-OperationRestore $op
+            if (!$machine.Auto -or $machine.Writes -ne ($before + 1)) { throw "Automatic management was not restored once for $status" }
+        }
+    }
+
     $resumePath = Join-Path $testRoot 'pagefile-restore.json'
     $pagefileOperation.OriginalValue.Settings = @(
         [pscustomobject]@{Name='C:\pagefile.sys'; InitialSize=1024; MaximumSize=2048},

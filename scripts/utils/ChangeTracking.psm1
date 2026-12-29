@@ -1147,7 +1147,8 @@ function Invoke-OperationRestore {
             }
             $originalSettings = @($original.Settings)
             $originalByName = @{}
-            if (-not [bool]$original.AutomaticManagedPagefile) {
+            $interruptedDisable = $Operation.NewValue -eq 'disabled' -and $Operation.Status -in 'Pending','Failed'
+            if (!$original.AutomaticManagedPagefile -or $interruptedDisable) {
                 foreach ($setting in $originalSettings) {
                     $name = [string]$setting.Name
                     if ([string]::IsNullOrWhiteSpace($name) -or $originalByName.ContainsKey($name)) {
@@ -1168,7 +1169,6 @@ function Invoke-OperationRestore {
                     }
                 }
                 if (!$original.AutomaticManagedPagefile -and $manual.Count -eq $originalSettings.Count) { return }
-                $interruptedDisable = $Operation.NewValue -eq 'disabled' -and $Operation.Status -in 'Pending','Failed'
                 if (!$Operation.RestoreStarted -and !$interruptedDisable -and ($manual.Count -or $Operation.NewValue -ne "disabled")) {
                     throw "Restore conflict: page file settings changed"
                 }
