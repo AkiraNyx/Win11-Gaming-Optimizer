@@ -8,6 +8,9 @@ export interface ItemStatus {
   available: boolean;
   applicable?: boolean;
   stateConsistent?: boolean;
+  repairable?: boolean;
+  repairSelected?: boolean;
+  adapterGuids?: string[];
   description: string;
   blockedReason?: string;
   blockedTargets?: TargetValue[];

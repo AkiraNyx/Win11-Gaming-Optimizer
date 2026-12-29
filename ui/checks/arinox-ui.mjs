@@ -643,6 +643,19 @@ async function assertExit(page, label) {
     await page.locator('dialog[open]').waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => localStorage.getItem('win11-optimizer-config')), '{original-broken-record');
     // Repeated Current clicks must refresh, including recovery from the first failed read.
+    const storedKey = await page.evaluate(() => Object.keys(localStorage).find(key => localStorage.getItem(key) === '{original-broken-record'));
+    const original = fs.readFileSync(path.join(repo, 'config/presets/extreme.json'), 'utf8');
+    await page.evaluate(([key, value]) => localStorage.setItem(key, value), [storedKey, original]);
+    await page.reload();
+    await page.getByRole('button', { name: '导出原配置', exact: true }).click();
+    assert.equal(await page.getByRole('dialog').locator('pre').textContent(), original);
+    await page.keyboard.press('Escape');
+    await page.locator('dialog').waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), storedKey), original);
+    await page.getByRole('button', { name: '放弃原配置', exact: true }).click();
+    await page.getByRole('button', { name: '清除原配置', exact: true }).click();
+    await page.locator('dialog').waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), storedKey), null);
     await page.evaluate(() => localStorage.removeItem('win11-optimizer-config'));
     mutationsEnabled = true;
     await page.setViewportSize({ width: 1440, height: 1000 });
@@ -754,6 +767,16 @@ async function assertExit(page, label) {
       return node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
     });
     assert.equal(accessibleLog, true);
+    await page.waitForFunction(() => !document.querySelector('.optimizer-collapse[data-motion-state="opening"], .optimizer-collapse[data-motion-state="closing"], .optimizer-switch-scene.is-leaving'));
+    const settled = await page.locator('.optimizer-sidebar').evaluate(sidebar => {
+      const log = sidebar.querySelector('.optimizer-log-button');
+      const rect = log.getBoundingClientRect();
+      const bounds = sidebar.getBoundingClientRect();
+      return { visible: rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1,
+        clickable: log.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)),
+        navigation: sidebar.querySelector('.optimizer-navigation').clientHeight };
+    });
+    assert.ok(settled.visible && settled.clickable && settled.navigation >= 80, JSON.stringify(settled));
     assert.equal(await page.evaluate(() => localStorage.getItem('win11-optimizer-config')), '{isolated-broken-record');
     await page.screenshot({ path: path.join(artifacts, 'combined-errors-fixed.png'), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
@@ -800,5 +823,10 @@ async function assertExit(page, label) {
     console.log(JSON.stringify({ feedbackPassed, dialogPassed, motionPassed, statePassed: stateChecks.passed }, null, 2));
     await extraContext.close();
     await context.close();
+  } catch (error) {
+    for (const [index, context] of browser.contexts().entries()) {
+      await context.pages()[0]?.screenshot({ path: path.join(artifacts, `failure-${index}.png`), timeout: 3000 }).catch(() => {});
+    }
+    throw error;
   } finally { await browser.close(); server.close(); }
 })().catch(error => { console.error(error); server.close(); process.exitCode = 1; });

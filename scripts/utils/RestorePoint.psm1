@@ -9,7 +9,7 @@ function New-OptimizationRestorePoint {
     if ($Description -notmatch '^Win11Opt-') { $Description = "Win11Opt-$Description" }
 
     try {
-        Enable-ComputerRestore -Drive "C:\" -ErrorAction SilentlyContinue
+        # Respect the configured protection state. A disabled system drive produces a backup warning.
         $before = @(Get-ComputerRestorePoint -ErrorAction SilentlyContinue | Select-Object -ExpandProperty SequenceNumber)
         $checkpointWarnings = @()
         Checkpoint-Computer -Description $Description -RestorePointType MODIFY_SETTINGS -ErrorAction Stop `
@@ -40,6 +40,7 @@ function New-OptimizationRestorePoint {
     } catch {
         $message = [string]$_.Exception.Message
         if ($message -notlike "$failurePrefix*") { $message = "$failurePrefix`: $message" }
+        $message += " Check System Protection for $env:SystemDrive if needed. Its settings were left unchanged."
         return [PSCustomObject]@{
             Success = $false
             Message = $message

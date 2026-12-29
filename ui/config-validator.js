@@ -52,7 +52,7 @@ const INTEGER_RANGES = {
 const ENUM_TARGETS = {
   "taskScheduling.disableBackgroundApps": ["userControl", "forceAllow", "forceDeny"],
   "powerManagement.disablePcieLpm": [0, 1, 2],
-  "powerManagement.aggressiveBoost": [0, 1, 2, 3, 4],
+  "powerManagement.aggressiveBoost": [0, 1, 2, 3, 4, 5, 6],
   "storageOptimization.optimizePagefile": ["systemManaged", "custom", "disabled"],
   "ssdOptimization.disablePrefetch": ["systemDefault", "enabled", "disabled", "custom"],
   "memoryOptimization.disableCrashDump": ["systemDefault", 0, 1, 2, 3, 7],

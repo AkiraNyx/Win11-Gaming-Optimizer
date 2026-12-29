@@ -2,11 +2,13 @@
 
 Import-Module (Join-Path $PSScriptRoot "NativeCommand.psm1")
 
-$Script:TrackerDataKey = "Win11Optimizer.ChangeTracker.v2"
+$Script:TrackerDataKey = "Win11Optimizer.ChangeTracker.v3"
 
 function New-OptimizationTrackerState {
     return [PSCustomObject]@{
-        SchemaVersion = 2
+        SchemaVersion = 3
+        UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        Baseline = $null
         Tool = "Win11Optimizer"
         SessionId = $null
         CreatedAt = $null
@@ -43,7 +45,7 @@ function Get-OptimizationTrackerState {
 function Write-AtomicJsonFile {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)]$Value,
+        [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()]$Value,
         [int]$Depth = 10
     )
 
@@ -54,10 +56,16 @@ function Write-AtomicJsonFile {
     }
 
     $tempPath = "$fullPath.$PID.$([guid]::NewGuid().ToString('N')).tmp"
-    $encoding = New-Object System.Text.UTF8Encoding($false)
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $Value -Depth $Depth -ErrorAction Stop))
     try {
-        [IO.File]::WriteAllText($tempPath, ($Value | ConvertTo-Json -Depth $Depth), $encoding)
-        Move-Item -LiteralPath $tempPath -Destination $fullPath -Force -ErrorAction Stop
+        $stream = [IO.FileStream]::new($tempPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        # Windows PowerShell's Move-Item -Force can delete the old file before the move succeeds.
+        if ([IO.File]::Exists($fullPath)) { [IO.File]::Replace($tempPath, $fullPath, [NullString]::Value) }
+        else { [IO.File]::Move($tempPath, $fullPath) }
     } finally {
         if (Test-Path -LiteralPath $tempPath) {
             Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
@@ -73,6 +81,7 @@ function Get-OptimizationChangeManifest {
 
     return [PSCustomObject][ordered]@{
         SchemaVersion = $state.SchemaVersion
+        UserSid = $state.UserSid
         Tool = $state.Tool
         SessionId = $state.SessionId
         CreatedAt = $state.CreatedAt
@@ -125,7 +134,8 @@ function Initialize-OptimizationChangeTracker {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
-        [string]$SessionId = ([guid]::NewGuid().ToString("N"))
+        [string]$SessionId = ([guid]::NewGuid().ToString("N")),
+        [hashtable]$Baseline
     )
 
     $state = Get-OptimizationTrackerState
@@ -134,6 +144,7 @@ function Initialize-OptimizationChangeTracker {
     $state.Operations.Clear()
     $state.Errors.Clear()
     $state.SessionId = $SessionId
+    $state.Baseline = $Baseline
     $state.CreatedAt = [DateTime]::UtcNow.ToString("o")
     $state.UpdatedAt = $state.CreatedAt
     $state.CompletedAt = $null
@@ -203,6 +214,49 @@ function Add-OptimizationSessionError {
     Save-OptimizationChangeJournal | Out-Null
 }
 
+function Assert-TrackedBaseline {
+    param([hashtable]$Baseline, $Kind, $Target, $OriginalValue, $Metadata)
+    if ($null -eq $Baseline) { return }
+    $key = "$Kind|$Target"
+    $current = $OriginalValue
+    switch ($Kind) {
+        'RegistryValue' {
+            $expected = $Baseline[$key]
+            if (!$expected -or $expected.Type -ne $Metadata.OriginalType -or
+                (ConvertTo-Json -InputObject $expected.Value -Compress) -cne (ConvertTo-Json -InputObject $OriginalValue -Compress)) {
+                throw "System state changed before registry write: $Target"
+            }
+            return
+        }
+        'PowerActiveScheme' { $key = 'PowerActiveScheme' }
+        'DnsServers' {
+            $key = "DnsServers|$($Metadata.InterfaceGuid)"
+            $current = if ($Metadata.WasAutomatic) { 'automatic' } else { $OriginalValue -join ',' }
+            if (!$Baseline.ContainsKey($key)) { throw "Unreviewed DNS adapter: $Target" }
+        }
+        'NicPowerManagement' {
+            $expected = $Baseline["NicPowerManagement|$($Metadata.InterfaceGuid)"]
+            foreach ($setting in $OriginalValue.PSObject.Properties) {
+                if (!$expected -or $expected[$setting.Name] -ne $setting.Value) { throw "Adapter power changed before write: $Target" }
+            }
+            return
+        }
+        'PowerSetting' {
+            if ($Metadata.SchemeGuid -ne $Baseline.PowerActiveScheme) { throw "Active power scheme changed before write" }
+            $key = "PowerSetting|$($Metadata.SettingGuid)"
+            $current = $OriginalValue.AC
+        }
+        'PageFileConfiguration' {
+            $current = if ($OriginalValue.AutomaticManagedPagefile) { 'systemManaged' } else {
+                @($OriginalValue.Settings | Sort-Object Name | ForEach-Object { "$($_.Name)|$($_.InitialSize)|$($_.MaximumSize)" }) -join ','
+            }
+        }
+    }
+    if ($Baseline.ContainsKey($key) -and $Baseline[$key] -ne $current) {
+        throw "System state changed before write: $Target"
+    }
+}
+
 function Add-TrackedChange {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("Registry","Service","Operation")][string]$Collection,
@@ -217,6 +271,7 @@ function Add-TrackedChange {
 
     $state = Get-OptimizationTrackerState
     if (-not $state.JournalPath) { throw "Change tracker has not been initialized with a journal path" }
+    Assert-TrackedBaseline $state.Baseline $Kind $Target $OriginalValue $Metadata
 
     $record = [PSCustomObject][ordered]@{
         Id = [guid]::NewGuid().ToString("N")
@@ -297,6 +352,11 @@ function Set-OptimizationChangeResult {
     if (-not $record) { throw "Tracked change was not found: $Id" }
     $record.Status = $Status
     $record.Error = $ErrorMessage
+    if ($Status -eq 'Applied' -and $record.Kind -eq 'PowerActiveScheme' -and $null -ne $state.Baseline) {
+        $state.Baseline.PowerActiveScheme = if ($record.NewValue -eq 'SCHEME_BALANCED') { '381b4222-f694-41f0-9685-ff5bb260df2e' } else { $record.NewValue }
+        # The approved scheme switch invalidates indexes read from the previous plan.
+        foreach ($key in @($state.Baseline.Keys -like 'PowerSetting|*')) { $state.Baseline.Remove($key) }
+    }
     Save-OptimizationChangeJournal | Out-Null
 }
 
@@ -317,14 +377,44 @@ function Get-PagefileSettingSnapshot {
     })
 }
 
+function Test-OptimizationManifestOwner {
+    param([Parameter(Mandatory = $true)]$Manifest)
+
+    if (($Manifest.SchemaVersion -isnot [int] -and $Manifest.SchemaVersion -isnot [long]) -or
+        $Manifest.SchemaVersion -notin @(2, 3)) { throw "Unsupported manifest schema version" }
+    if ($null -ne $Manifest.PSObject.Properties["UserSid"]) {
+        if ($Manifest.UserSid -isnot [string] -or $Manifest.UserSid -cnotmatch '^S-1-[0-9]+(?:-[0-9]+){1,15}$') {
+            throw "Invalid Windows account SID in manifest"
+        }
+        $owner = [Security.Principal.SecurityIdentifier]::new($Manifest.UserSid)
+        if ($owner.Value -cne $Manifest.UserSid) { throw "Invalid Windows account SID in manifest" }
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if (!$sid) { throw "Cannot identify the current Windows account" }
+        return $owner.Value -eq $sid
+    }
+    # Before v3 only machine-wide records can be safely replayed without an owner.
+    if ([int]$Manifest.SchemaVersion -ne 2) { throw "Missing Windows account SID in manifest" }
+    foreach ($entry in $Manifest.RegistryExports) {
+        if ([string]$entry.RegistryPath -notmatch '^HKLM:\\') { return $false }
+    }
+    foreach ($entry in @($Manifest.RegistryChanges) + @($Manifest.Changes) + @($Manifest.RegistryValueSnapshots)) {
+        if ($entry -and [string]$entry.Metadata.Path -notmatch '^HKLM:\\') { return $false }
+    }
+    return $true
+}
+
 function Read-OptimizationChangeManifest {
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$SkipOtherUsers)
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Change manifest was not found: $Path" }
     $data = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
     if ($data.Tool -ne "Win11Optimizer" -or [int]$data.SchemaVersion -lt 2 -or -not $data.SessionId) {
         throw "Unsupported or untrusted change manifest: $Path"
+    }
+    if (-not (Test-OptimizationManifestOwner $data)) {
+        if ($SkipOtherUsers) { return $null }
+        throw "Cannot verify change manifest ownership for the current Windows user: $Path"
     }
     return $data
 }
@@ -426,6 +516,7 @@ function Set-OptimizationChangeRecordRestored {
     }
 
     $record.Status = "Restored"
+    $record.PSObject.Properties.Remove("RestoreStarted")
     $restoredAt = [DateTime]::UtcNow.ToString("o")
     if ($null -eq $record.PSObject.Properties["RestoredFromStatus"]) {
         $record | Add-Member -NotePropertyName RestoredFromStatus -NotePropertyValue $restoredFromStatus
@@ -590,7 +681,7 @@ function Invoke-OptimizationManifestRestore {
             switch ($entry.Collection) {
                 "Registry" { $null = & $RegistryRestoreAction $record }
                 "Service" { $null = & $ServiceRestoreAction $record }
-                "Operation" { $null = Invoke-OperationRestore -Operation $record }
+                "Operation" { $null = Invoke-OperationRestore -Operation $record -JournalPath $ChangesJsonPath }
             }
         } catch {
             $errors.Add("${label}: $($_.Exception.Message)") | Out-Null
@@ -641,6 +732,32 @@ function Get-OptimizerAdapterIpv4DnsState {
     }
 }
 
+function Get-OptimizerAdapterByGuid {
+    param([Parameter(Mandatory = $true)][guid]$InterfaceGuid)
+
+    if ($InterfaceGuid -eq [guid]::Empty) { throw "A valid adapter GUID is required" }
+    $matching = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
+        $candidate = [guid]::Empty
+        [guid]::TryParse([string]$_.InterfaceGuid, [ref]$candidate) -and $candidate -eq $InterfaceGuid
+    })
+    if ($matching.Count -ne 1) { throw "Could not verify the network adapter recorded in the journal" }
+    return $matching[0]
+}
+
+function Get-VerifiedAdapterPower {
+    param([Parameter(Mandatory = $true)]$Adapter)
+
+    $guid = [guid]$Adapter.InterfaceGuid
+    $name = [WildcardPattern]::Escape($Adapter.Name)
+    $power = @(Get-NetAdapterPowerManagement -Name $name -ErrorAction Stop)
+    $verified = @(Get-NetAdapter -Name $name -ErrorAction Stop)
+    if ($guid -eq [guid]::Empty -or $power.Count -ne 1 -or $verified.Count -ne 1 -or
+        $verified[0].Name -ne $Adapter.Name -or [guid]$verified[0].InterfaceGuid -ne $guid) {
+        throw "Could not verify adapter power management identity for $($Adapter.Name)"
+    }
+    return $power[0]
+}
+
 function Restore-OptimizerAdapterIpv4Dns {
     param([Parameter(Mandatory = $true)]$Operation)
 
@@ -662,34 +779,27 @@ function Restore-OptimizerAdapterIpv4Dns {
     if ($null -eq $guidProperty -and $wasAutomatic) {
         throw "Legacy DNS journal cannot verify the original DNS mode; select a verified backup or restore the adapter DNS manually"
     }
-    $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
     if ($null -ne $guidProperty) {
-        $interfaceGuid = [guid]$guidProperty.Value
-        if ($interfaceGuid -eq [guid]::Empty) { throw "DNS journal has an invalid adapter GUID" }
-        $matchingAdapters = @($adapters | Where-Object {
-            $candidate = [guid]::Empty
-            [guid]::TryParse([string]$_.InterfaceGuid, [ref]$candidate) -and $candidate -eq $interfaceGuid
-        })
+        $adapter = Get-OptimizerAdapterByGuid $guidProperty.Value
     } else {
+        $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
         $interfaceIndex = 0
         $interfaceName = [string]$Operation.Metadata.InterfaceName
         if (-not [int]::TryParse([string]$Operation.Target, [ref]$interfaceIndex) -or $interfaceIndex -le 0 -or [string]::IsNullOrWhiteSpace($interfaceName)) {
             throw "Legacy DNS journal has no verifiable adapter identity"
         }
         $matchingAdapters = @($adapters | Where-Object { $_.InterfaceIndex -eq $interfaceIndex -and $_.Name -eq $interfaceName })
+        if ($matchingAdapters.Count -ne 1) { throw "Could not verify the network adapter recorded in the DNS journal" }
+        $adapter = $matchingAdapters[0]
     }
-    if ($matchingAdapters.Count -ne 1) { throw "Could not verify the network adapter recorded in the DNS journal" }
-    $adapter = $matchingAdapters[0]
     $current = Get-OptimizerAdapterIpv4DnsState -Adapter $adapter
     $addressesMatch = ($current.Addresses -join ',') -eq ($savedAddresses -join ',')
     if ($current.Automatic -eq $wasAutomatic -and ($addressesMatch -or $wasAutomatic)) { return }
 
-    if ($null -eq $guidProperty) {
-        $appliedAutomatic = $Operation.NewValue -is [string] -and $Operation.NewValue -eq "automatic"
-        $appliedAddressesMatch = -not $appliedAutomatic -and (($current.Addresses -join ',') -eq (@($Operation.NewValue) -join ','))
-        if ($current.Automatic -ne $appliedAutomatic -or (-not $appliedAutomatic -and -not $appliedAddressesMatch)) {
-            throw "The adapter does not match the applied DNS settings in the legacy journal"
-        }
+    $appliedAutomatic = $Operation.NewValue -is [string] -and $Operation.NewValue -eq "automatic"
+    $appliedAddressesMatch = ($current.Addresses -join ',') -eq (@($Operation.NewValue) -join ',')
+    if ($current.Automatic -ne $appliedAutomatic -or (-not $appliedAutomatic -and -not $appliedAddressesMatch)) {
+        throw "Restore conflict: the adapter does not match the applied DNS settings in the journal"
     }
 
     if ($wasAutomatic) {
@@ -707,6 +817,7 @@ function Wait-NetAdapterPowerManagementReady {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$Name,
+        [guid]$InterfaceGuid = [guid]::Empty,
         [ValidateRange(0, 300)][int]$TimeoutSeconds = 30,
         [ValidateRange(1, 5000)][int]$PollIntervalMilliseconds = 250
     )
@@ -716,10 +827,12 @@ function Wait-NetAdapterPowerManagementReady {
     $lastError = $null
     do {
         try {
-            $adapter = Get-NetAdapter -Name $Name -ErrorAction Stop
+            $adapter = Get-NetAdapter -Name ([WildcardPattern]::Escape($Name)) -ErrorAction Stop
+            if ($InterfaceGuid -ne [guid]::Empty -and [guid]$adapter.InterfaceGuid -ne $InterfaceGuid) { throw "Adapter identity changed" }
             $lastStatus = [string]$adapter.Status
             if ($lastStatus -eq "Up") {
-                return (Get-NetAdapterPowerManagement -Name $Name -ErrorAction Stop)
+                if ($InterfaceGuid -ne [guid]::Empty) { return Get-VerifiedAdapterPower $adapter }
+                return (Get-NetAdapterPowerManagement -Name ([WildcardPattern]::Escape($Name)) -ErrorAction Stop)
             }
         } catch {
             $lastError = $_.Exception.Message
@@ -733,16 +846,93 @@ function Wait-NetAdapterPowerManagementReady {
     throw "Timed out waiting for network adapter '$Name' to return to Up with readable power-management settings after $TimeoutSeconds seconds.$details"
 }
 
+function Get-BcdElementSnapshot {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("{current}", "{bootmgr}")][string]$Identifier,
+        [Parameter(Mandatory = $true)][string]$Element
+    )
+
+    $result = Invoke-CheckedNativeCommand -FilePath "bcdedit.exe" -ArgumentList @("/enum", $Identifier)
+    foreach ($line in @($result.Output)) {
+        if ($line.ToString() -match "^\s*$([regex]::Escape($Element))\s+(.+?)\s*$") {
+            return [PSCustomObject]@{ Exists = $true; Value = $Matches[1] }
+        }
+    }
+    return [PSCustomObject]@{ Exists = $false; Value = $null }
+}
+
+function Get-ActivePowerSchemeGuid {
+    $result = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/getactivescheme")
+    $guid = Get-GuidFromText -InputObject $result.Output
+    if (-not $guid) { throw "Unable to determine the active power scheme" }
+    return $guid
+}
+
+function Get-PowerSettingSnapshot {
+    param(
+        [Parameter(Mandatory = $true)][string]$SchemeGuid,
+        [Parameter(Mandatory = $true)][string]$Subgroup,
+        [Parameter(Mandatory = $true)][string]$Setting
+    )
+
+    $result = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/qh", $SchemeGuid, $Subgroup, $Setting)
+    $text = (@($result.Output) | ForEach-Object { $_.ToString() }) -join "`n"
+    $matches = [regex]::Matches($text, '(?i)0x([0-9a-f]{8})')
+    if ($matches.Count -lt 2) { throw "Unable to read power setting $Setting" }
+    return [PSCustomObject]@{
+        AC = [Convert]::ToUInt32($matches[$matches.Count - 2].Groups[1].Value, 16)
+        DC = [Convert]::ToUInt32($matches[$matches.Count - 1].Groups[1].Value, 16)
+    }
+}
+
+function Test-OperationRestoreNeeded {
+    param($Operation, $Current)
+    if ($Current -eq $Operation.OriginalValue) { return $false }
+    if ($Current -ne $Operation.NewValue) { throw "Restore conflict: $($Operation.Target) no longer matches the applied state" }
+    return $true
+}
+
+function Get-OptimizerSchemeFingerprint {
+    param([Parameter(Mandatory = $true)][guid]$Scheme)
+
+    $query = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/qh", $Scheme.ToString())
+    $text = ($query.Output -join "`n").Trim()
+    if ((Get-GuidFromText $text) -ne $Scheme.ToString() -or $text -notmatch '(?i)0x[0-9a-f]{8}') {
+        throw "Cannot verify power scheme contents: $Scheme"
+    }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToBase64String($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) }
+    finally { $hash.Dispose() }
+}
+
+function Set-OperationRestoreStarted {
+    param($Operation, [string]$JournalPath)
+
+    if ($Operation.RestoreStarted -eq $true) { return }
+    if ($JournalPath) {
+        # Earlier entries may have been completed since this operation was read.
+        $journal = Read-OptimizationChangeManifest -Path $JournalPath
+        $match = @($journal.Operations | Where-Object { $_.Id -eq $Operation.Id })
+        if ($match.Count -ne 1 -or $match[0].Status -eq 'Restored') { throw "Cannot checkpoint restore: $($Operation.Id)" }
+        $match[0] | Add-Member -NotePropertyName RestoreStarted -NotePropertyValue $true -Force
+        Write-AtomicJsonFile -Path $JournalPath -Value $journal
+    }
+    $Operation | Add-Member -NotePropertyName RestoreStarted -NotePropertyValue $true -Force
+}
+
 function Invoke-OperationRestore {
-    param([Parameter(Mandatory = $true)]$Operation)
+    param([Parameter(Mandatory = $true)]$Operation, [string]$JournalPath)
 
     switch ($Operation.Kind) {
         "PowerActiveScheme" {
             $guid = [string]$Operation.OriginalValue
             if ($guid -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { throw "Invalid saved power scheme GUID" }
+            $active = Get-ActivePowerSchemeGuid
+            if ($active -eq $guid) { return }
+            $applied = if ($Operation.NewValue -eq "SCHEME_BALANCED") { "381b4222-f694-41f0-9685-ff5bb260df2e" } else { $Operation.NewValue }
+            if ($active -ne $applied) { throw "Restore conflict: active power scheme changed after optimization" }
             Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setactive", $guid) | Out-Null
-            $active = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/getactivescheme")
-            if ((Get-GuidFromText -InputObject $active.Output) -ne $guid.ToLowerInvariant()) {
+            if ((Get-ActivePowerSchemeGuid) -ne $guid) {
                 throw "Power scheme verification failed after restore: $guid"
             }
         }
@@ -756,6 +946,10 @@ function Invoke-OperationRestore {
                     $active = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/getactivescheme")
                     if ((Get-GuidFromText -InputObject $active.Output) -eq $guid.ToLowerInvariant()) {
                         throw "Cannot delete the optimizer power scheme while it is active"
+                    }
+                    if (!$Operation.Metadata.CreatedFingerprint -or
+                        (Get-OptimizerSchemeFingerprint $guid) -cne $Operation.Metadata.CreatedFingerprint) {
+                        throw "Restore conflict: the created power scheme was customized or has no verified baseline. Kept $guid"
                     }
                     Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/delete", $guid) | Out-Null
                     $updatedList = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/list")
@@ -774,22 +968,34 @@ function Invoke-OperationRestore {
             foreach ($value in @($scheme, $subgroup, $setting)) {
                 if ($value -notmatch '^[A-Za-z0-9_-]+$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { throw "Invalid power setting identifier" }
             }
-            if ($null -ne $Operation.OriginalValue.AC) {
-                Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setacvalueindex", $scheme, $subgroup, $setting, [string]$Operation.OriginalValue.AC) | Out-Null
+            $current = Get-PowerSettingSnapshot $scheme $subgroup $setting
+            $pending = @()
+            foreach ($axis in @("AC", "DC")) {
+                $before = $Operation.OriginalValue.$axis
+                $after = $Operation.NewValue.$axis
+                if ($null -eq $before -or $before -eq $after) { continue }
+                if ($current.$axis -eq [uint32]$before) { continue }
+                if ($null -eq $after -or $current.$axis -ne [uint32]$after) {
+                    throw "Restore conflict: $axis power setting changed after optimization: $setting"
+                }
+                $pending += $axis
             }
-            if ($null -ne $Operation.OriginalValue.DC) {
-                Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setdcvalueindex", $scheme, $subgroup, $setting, [string]$Operation.OriginalValue.DC) | Out-Null
+            if (!$pending.Count -and !$Operation.RestoreStarted) { return }
+            Set-OperationRestoreStarted $Operation $JournalPath
+            foreach ($axis in $pending) {
+                $command = if ($axis -eq "AC") { "/setacvalueindex" } else { "/setdcvalueindex" }
+                Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @($command, $scheme, $subgroup, $setting, [string]$Operation.OriginalValue.$axis) | Out-Null
             }
-            $updated = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/qh", $scheme, $subgroup, $setting)
-            $updatedText = (@($updated.Output) | ForEach-Object { $_.ToString() }) -join "`n"
-            $indexes = [regex]::Matches($updatedText, '(?i)0x([0-9a-f]{8})')
-            if ($indexes.Count -lt 2) { throw "Unable to verify restored power setting: $setting" }
-            $updatedAc = [Convert]::ToUInt32($indexes[$indexes.Count - 2].Groups[1].Value, 16)
-            $updatedDc = [Convert]::ToUInt32($indexes[$indexes.Count - 1].Groups[1].Value, 16)
-            if (($null -ne $Operation.OriginalValue.AC -and $updatedAc -ne [uint32]$Operation.OriginalValue.AC) -or
-                ($null -ne $Operation.OriginalValue.DC -and $updatedDc -ne [uint32]$Operation.OriginalValue.DC)) {
-                throw "Power setting verification failed after restore: $setting"
+            if ((Get-ActivePowerSchemeGuid) -eq $scheme) {
+                Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setactive", $scheme) | Out-Null
+                if ((Get-ActivePowerSchemeGuid) -ne $scheme) { throw "Power scheme reactivation failed: $scheme" }
             }
+            $updated = Get-PowerSettingSnapshot $scheme $subgroup $setting
+            foreach ($axis in "AC", "DC") {
+                if ($null -eq $Operation.OriginalValue.$axis -or $Operation.OriginalValue.$axis -eq $Operation.NewValue.$axis) { continue }
+                if ($updated.$axis -ne [uint32]$Operation.OriginalValue.$axis) { throw "Power setting verification failed after restore: $setting ($axis)" }
+            }
+            $Operation.RestoreStarted = $false
         }
         "DnsServers" {
             Restore-OptimizerAdapterIpv4Dns -Operation $Operation
@@ -821,6 +1027,9 @@ function Invoke-OperationRestore {
             }
         }
         "DefenderPreference" {
+            $current = (Get-MpPreference -ErrorAction Stop).PSObject.Properties[[string]$Operation.Target]
+            if (!$current) { throw "Defender preference unavailable: $($Operation.Target)" }
+            if (!(Test-OperationRestoreNeeded $Operation $current.Value)) { return }
             switch ([string]$Operation.Target) {
                 "ScanScheduleDay" { Set-MpPreference -ScanScheduleDay ([int]$Operation.OriginalValue) -ErrorAction Stop }
                 "ScanScheduleQuickScanTime" { Set-MpPreference -ScanScheduleQuickScanTime ([int]$Operation.OriginalValue) -ErrorAction Stop }
@@ -840,25 +1049,16 @@ function Invoke-OperationRestore {
             if ($allowedElements -notcontains $element -or $identifier -notmatch '^\{(current|bootmgr)\}$') {
                 throw "Unsupported BCD target: $identifier $element"
             }
+            $current = Get-BcdElementSnapshot $identifier $element
+            if (!(Test-OperationRestoreNeeded $Operation $current.Value)) { return }
             if ([bool]$Operation.OriginalExists) {
                 Invoke-CheckedNativeCommand -FilePath "bcdedit.exe" -ArgumentList @("/set", $identifier, $element, [string]$Operation.OriginalValue) | Out-Null
             } else {
-                $current = Invoke-CheckedNativeCommand -FilePath "bcdedit.exe" -ArgumentList @("/enum", $identifier)
-                $currentText = (@($current.Output) | ForEach-Object { $_.ToString() }) -join "`n"
-                if ($currentText -match "(?im)^\s*$([regex]::Escape($element))\s+") {
-                    Invoke-CheckedNativeCommand -FilePath "bcdedit.exe" -ArgumentList @("/deletevalue", $identifier, $element) | Out-Null
-                }
+                Invoke-CheckedNativeCommand -FilePath "bcdedit.exe" -ArgumentList @("/deletevalue", $identifier, $element) | Out-Null
             }
-            $updated = Invoke-CheckedNativeCommand -FilePath "bcdedit.exe" -ArgumentList @("/enum", $identifier)
-            $updatedText = (@($updated.Output) | ForEach-Object { $_.ToString() }) -join "`n"
-            $pattern = "(?im)^\s*$([regex]::Escape($element))\s+(.+?)\s*$"
-            $updatedMatch = [regex]::Match($updatedText, $pattern)
-            if ([bool]$Operation.OriginalExists) {
-                if (-not $updatedMatch.Success -or -not [string]::Equals($updatedMatch.Groups[1].Value, [string]$Operation.OriginalValue, [StringComparison]::OrdinalIgnoreCase)) {
-                    throw "BCD element verification failed after restore: $identifier $element"
-                }
-            } elseif ($updatedMatch.Success) {
-                throw "BCD element still exists after restore: $identifier $element"
+            $updated = Get-BcdElementSnapshot $identifier $element
+            if ($updated.Exists -ne $Operation.OriginalExists -or $updated.Value -ne $Operation.OriginalValue) {
+                throw "BCD element verification failed after restore: $identifier $element"
             }
         }
         "FsutilBehavior" {
@@ -878,12 +1078,15 @@ function Invoke-OperationRestore {
             if ($fileSystem -and ($behavior -ine "DisableDeleteNotify" -or @("NTFS", "ReFS") -notcontains $fileSystem)) {
                 throw "Unsupported fsutil file-system qualifier: $fileSystem"
             }
+            $queryArguments = @("behavior", "query", $behavior)
+            if ($fileSystem) { $queryArguments += $fileSystem }
+            $current = Invoke-CheckedNativeCommand -FilePath "fsutil.exe" -ArgumentList $queryArguments
+            if (($current.Output -join " ") -notmatch '=\s*(\d+)') { throw "Unable to read fsutil behavior: $behavior" }
+            if (!(Test-OperationRestoreNeeded $Operation ([int]$Matches[1]))) { return }
             $arguments = @("behavior", "set", $behavior)
             if ($fileSystem) { $arguments += $fileSystem }
             $arguments += [string]$Operation.OriginalValue
             Invoke-CheckedNativeCommand -FilePath "fsutil.exe" -ArgumentList $arguments | Out-Null
-            $queryArguments = @("behavior", "query", $behavior)
-            if ($fileSystem) { $queryArguments += $fileSystem }
             $queryResult = Invoke-CheckedNativeCommand -FilePath "fsutil.exe" -ArgumentList $queryArguments
             $queryText = (@($queryResult.Output) | ForEach-Object { $_.ToString() }) -join "`n"
             if ($queryText -notmatch '=\s*(\d+)' -or [int]$Matches[1] -ne [int]$Operation.OriginalValue) {
@@ -891,6 +1094,8 @@ function Invoke-OperationRestore {
             }
         }
         "Hibernation" {
+            $current = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Power" -Name "HibernateEnabled" -ErrorAction Stop
+            if (!(Test-OperationRestoreNeeded $Operation ([int]$current.HibernateEnabled -ne 0))) { return }
             $mode = if ([bool]$Operation.OriginalValue) { "on" } else { "off" }
             Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/hibernate", $mode) | Out-Null
             $updated = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Power" -Name "HibernateEnabled" -ErrorAction Stop
@@ -899,6 +1104,9 @@ function Invoke-OperationRestore {
             }
         }
         "MemoryCompression" {
+            $current = (Get-MMAgent -ErrorAction Stop).MemoryCompression
+            if ($null -eq $current) { throw "Unable to read memory compression policy" }
+            if (!(Test-OperationRestoreNeeded $Operation $current)) { return }
             if ([bool]$Operation.OriginalValue) { Enable-MMAgent -MemoryCompression -ErrorAction Stop }
             else { Disable-MMAgent -MemoryCompression -ErrorAction Stop }
             if ([bool](Get-MMAgent -ErrorAction Stop).MemoryCompression -ne [bool]$Operation.OriginalValue) {
@@ -907,16 +1115,23 @@ function Invoke-OperationRestore {
         }
         "NicPowerManagement" {
             $allowedProperties = @("ArpOffload", "D0PacketCoalescing", "DeviceSleepOnDisconnect", "NSOffload", "RsnRekeyOffload", "SelectiveSuspend", "WakeOnMagicPacket", "WakeOnPattern")
-            $parameters = @{ Name = [string]$Operation.Target; ErrorAction = "Stop" }
+            if (-not $Operation.Metadata.InterfaceGuid) { throw "Cannot verify a legacy adapter power journal without a GUID" }
+            $adapter = Get-OptimizerAdapterByGuid $Operation.Metadata.InterfaceGuid
+            $power = Get-VerifiedAdapterPower $adapter
+            $parameters = @{ InputObject = $power; ErrorAction = "Stop" }
+            $recorded = $false
             foreach ($propertyName in $allowedProperties) {
-                $property = $Operation.OriginalValue.PSObject.Properties[$propertyName]
-                if ($null -ne $property -and @("Enabled", "Disabled") -contains [string]$property.Value) {
-                    $parameters[$propertyName] = [string]$property.Value
-                }
+                $original = [string]$Operation.OriginalValue.$propertyName
+                if (@("Enabled", "Disabled") -notcontains $original -or $original -eq $Operation.NewValue) { continue }
+                $recorded = $true
+                if ([string]$power.$propertyName -eq $original) { continue }
+                if ([string]$power.$propertyName -ne [string]$Operation.NewValue) { throw "Restore conflict: adapter power setting $propertyName changed" }
+                $parameters[$propertyName] = $original
             }
-            if ($parameters.Count -le 2) { throw "No restorable adapter power settings were recorded" }
+            if (-not $recorded) { throw "No restorable adapter power settings were recorded" }
+            if ($parameters.Count -eq 2) { return }
             Set-NetAdapterPowerManagement @parameters
-            $updated = Wait-NetAdapterPowerManagementReady -Name ([string]$Operation.Target)
+            $updated = Wait-NetAdapterPowerManagementReady -Name $adapter.Name -InterfaceGuid $adapter.InterfaceGuid
             foreach ($propertyName in $allowedProperties) {
                 if (-not $parameters.ContainsKey($propertyName)) { continue }
                 if ([string]$updated.PSObject.Properties[$propertyName].Value -ne [string]$parameters[$propertyName]) {
@@ -927,10 +1142,12 @@ function Invoke-OperationRestore {
         "PageFileConfiguration" {
             $original = $Operation.OriginalValue
             $computerSystem = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
-            $computerSystem | Set-CimInstance -Property @{ AutomaticManagedPagefile = [bool]$original.AutomaticManagedPagefile } -ErrorAction Stop | Out-Null
+            if ($computerSystem.AutomaticManagedPagefile -isnot [bool] -or $original.AutomaticManagedPagefile -isnot [bool]) {
+                throw "Cannot verify page file management state"
+            }
             $originalSettings = @($original.Settings)
+            $originalByName = @{}
             if (-not [bool]$original.AutomaticManagedPagefile) {
-                $originalByName = @{}
                 foreach ($setting in $originalSettings) {
                     $name = [string]$setting.Name
                     if ([string]::IsNullOrWhiteSpace($name) -or $originalByName.ContainsKey($name)) {
@@ -938,6 +1155,29 @@ function Invoke-OperationRestore {
                     }
                     $originalByName[$name] = $setting
                 }
+            }
+            if ($computerSystem.AutomaticManagedPagefile) {
+                if ($original.AutomaticManagedPagefile) { return }
+                if ($Operation.NewValue.AutomaticManagedPagefile -ne $true) { throw "Restore conflict: page file mode changed" }
+            } else {
+                $manual = @(Get-PagefileSettingSnapshot)
+                foreach ($setting in $manual) {
+                    $saved = $originalByName[$setting.Name]
+                    if (!$saved -or $saved.InitialSize -ne $setting.InitialSize -or $saved.MaximumSize -ne $setting.MaximumSize) {
+                        throw "Restore conflict: page file settings changed"
+                    }
+                }
+                if (!$original.AutomaticManagedPagefile -and $manual.Count -eq $originalSettings.Count) { return }
+                $interruptedDisable = $Operation.NewValue -eq 'disabled' -and $Operation.Status -in 'Pending','Failed'
+                if (!$Operation.RestoreStarted -and !$interruptedDisable -and ($manual.Count -or $Operation.NewValue -ne "disabled")) {
+                    throw "Restore conflict: page file settings changed"
+                }
+            }
+            Set-OperationRestoreStarted $Operation $JournalPath
+            if ($computerSystem.AutomaticManagedPagefile -ne $original.AutomaticManagedPagefile) {
+                $computerSystem | Set-CimInstance -Property @{ AutomaticManagedPagefile = $original.AutomaticManagedPagefile } -ErrorAction Stop | Out-Null
+            }
+            if (-not $original.AutomaticManagedPagefile) {
                 $currentSettings = @(Get-CimInstance Win32_PageFileSetting -ErrorAction Stop)
                 foreach ($setting in $currentSettings) {
                     if (-not $originalByName.ContainsKey([string]$setting.Name)) {
@@ -946,6 +1186,7 @@ function Invoke-OperationRestore {
                 }
                 foreach ($setting in $originalSettings) {
                     $existing = $currentSettings | Where-Object { $_.Name -eq [string]$setting.Name } | Select-Object -First 1
+                    if ($existing -and $existing.InitialSize -eq $setting.InitialSize -and $existing.MaximumSize -eq $setting.MaximumSize) { continue }
                     if ($existing) {
                         $existing | Set-CimInstance -Property @{ InitialSize = [uint32]$setting.InitialSize; MaximumSize = [uint32]$setting.MaximumSize } -ErrorAction Stop | Out-Null
                     } else {
@@ -980,8 +1221,8 @@ function Restore-OptimizationStateChanges {
 
     return Invoke-TrackedRestoreRecords -ChangesJsonPath $ChangesJsonPath -Collection Operation -PriorityKind "PowerActiveScheme" -RestoreAction {
         param($operation)
-        Invoke-OperationRestore -Operation $operation
+        Invoke-OperationRestore -Operation $operation -JournalPath $ChangesJsonPath
     }
 }
 
-Export-ModuleMember -Function Initialize-OptimizationChangeTracker, Set-OptimizationChangeSession, Clear-OptimizationTrackedChanges, Add-OptimizationSessionError, Save-OptimizationChangeJournal, Test-OptimizationChangeJournalHealthy, Get-OptimizationChangeManifest, Add-RegistryChangeRecord, Add-ServiceChangeRecord, Register-OptimizationChange, Set-OptimizationChangeResult, Get-TrackedRegistryChanges, Get-TrackedServiceChanges, Get-TrackedOperations, Get-PagefileSettingSnapshot, Read-OptimizationChangeManifest, Get-OptimizationManifestRestoreState, Set-OptimizationManifestStatus, Set-OptimizationChangeRecordRestored, Invoke-TrackedRestoreRecords, Invoke-OptimizationManifestRestore, Get-OptimizerAdapterIpv4RegistryPath, Get-OptimizerAdapterIpv4DnsState, Wait-NetAdapterPowerManagementReady, Restore-OptimizationStateChanges
+Export-ModuleMember -Function Get-OptimizerSchemeFingerprint, Write-AtomicJsonFile, Test-OptimizationManifestOwner, Get-BcdElementSnapshot, Get-ActivePowerSchemeGuid, Get-PowerSettingSnapshot, Initialize-OptimizationChangeTracker, Set-OptimizationChangeSession, Clear-OptimizationTrackedChanges, Add-OptimizationSessionError, Save-OptimizationChangeJournal, Test-OptimizationChangeJournalHealthy, Get-OptimizationChangeManifest, Add-RegistryChangeRecord, Add-ServiceChangeRecord, Register-OptimizationChange, Set-OptimizationChangeResult, Get-TrackedRegistryChanges, Get-TrackedServiceChanges, Get-TrackedOperations, Get-PagefileSettingSnapshot, Read-OptimizationChangeManifest, Get-OptimizationManifestRestoreState, Set-OptimizationManifestStatus, Set-OptimizationChangeRecordRestored, Invoke-TrackedRestoreRecords, Invoke-OptimizationManifestRestore, Get-OptimizerAdapterIpv4RegistryPath, Get-OptimizerAdapterIpv4DnsState, Get-VerifiedAdapterPower, Wait-NetAdapterPowerManagementReady, Restore-OptimizationStateChanges

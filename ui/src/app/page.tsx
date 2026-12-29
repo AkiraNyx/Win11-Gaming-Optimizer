@@ -26,7 +26,7 @@ import { useOptimizationConfig } from "@/hooks/use-optimization-config";
 import { useSystemStatus } from "@/hooks/use-system-status";
 import { apiFetch } from "@/lib/api";
 import { categories } from "@/lib/categories";
-import { countCategoryChanges, countChanges, exportToJSON, generatePresetConfig } from "@/lib/presets";
+import { countCategoryChanges, countChanges, exportToJSON, generatePresetConfig, reviewedChanges } from "@/lib/presets";
 import type { ConfigPresetLevel, PresetLevel } from "@/types/optimization";
 import type { QuickOptimizationRestoration, QuickOptimizationRestoreStatus, QuickOptimizationResult, QuickOptimizationState } from "@/types/performance";
 import type { RestoreAvailabilityState, RuntimeCapabilities, RuntimeInitializationState } from "@/types/runtime";
@@ -43,7 +43,19 @@ function canReceiveFocus(target: HTMLElement | null): target is HTMLElement {
 }
 
 export default function Home() {
-  const { status: systemStatus, loading: statusLoading, error: statusError, refresh: refreshStatus } = useSystemStatus();
+  const { status: liveStatus, loading: statusLoading, error: statusError, refresh: refreshStatus } = useSystemStatus();
+  const [repairs, setRepairs] = useState<string[]>([]);
+  const systemStatus = useMemo(() => {
+    const status = { ...liveStatus };
+    for (const key of repairs) {
+      const [category, id] = key.split(".");
+      const item = status[category]?.[id];
+      if (item?.repairable && item.stateConsistent === false) {
+        status[category] = { ...status[category], [id]: { ...item, repairSelected: true } };
+      }
+    }
+    return status;
+  }, [liveStatus, repairs]);
   const {
     config,
     activePreset,
@@ -54,6 +66,7 @@ export default function Home() {
     importConfig,
     resetExecutedCommands,
     discardStoredConfig,
+    savedV2Json,
     changes,
     configError,
     categorySyncError,
@@ -64,6 +77,7 @@ export default function Home() {
   const hardware = useHardwareDetect();
   const [activeCategory, setActiveCategory] = useState("dashboard");
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportSaved, setExportSaved] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [optimizeOpen, setOptimizeOpen] = useState(false);
   const [quickOptimization, setQuickOptimization] = useState<QuickOptimizationState>(null);
@@ -138,7 +152,7 @@ export default function Home() {
     const requestId = ++restoreRequestIdRef.current;
     setRestoreAvailability("loading");
     try {
-      const response = await apiFetch("/api/restore/availability");
+      const response = await apiFetch("/api/restore/availability", { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) throw new Error("Restore availability API unavailable");
       const data = await response.json() as { available?: boolean; invalidCount?: number };
       if (typeof data.available !== "boolean") throw new Error("Invalid restore availability response");
@@ -186,6 +200,7 @@ export default function Home() {
 
   const jsonContent = useMemo(() => exportToJSON(config, hardware), [config, hardware]);
   const categoryChangeCounts = useMemo(() => countCategoryChanges(config, systemStatus), [config, systemStatus]);
+  const executionReview = useMemo(() => reviewedChanges(config, systemStatus), [config, systemStatus]);
   const currentCategory = categories.find((c) => c.id === activeCategory);
 
   const refreshForAction = async (source: "current" | string) => {
@@ -205,7 +220,10 @@ export default function Home() {
     if (preset === "custom") return;
     if (preset === "current") {
       const freshStatus = await refreshForAction("current");
-      if (freshStatus) applyPreset("current", freshStatus);
+      if (freshStatus) {
+        setRepairs([]);
+        applyPreset("current", freshStatus);
+      }
       return;
     }
     presetTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -246,7 +264,10 @@ export default function Home() {
     return status !== null && availability !== "error";
   }, [refreshRestoreAvailability, refreshStatus]);
   const handleOptimizationComplete = useCallback((succeeded: boolean) => {
-    if (succeeded) resetExecutedCommands();
+    if (succeeded) {
+      setRepairs([]);
+      resetExecutedCommands();
+    }
     return handleStatusRefreshComplete();
   }, [handleStatusRefreshComplete, resetExecutedCommands]);
   useLayoutEffect(() => {
@@ -258,7 +279,9 @@ export default function Home() {
   }, [interactionBusy, runtimeLoading]);
   const handleCategorySync = async (categoryId: string) => {
     const freshStatus = await refreshForAction(categoryId);
-    if (freshStatus) syncCategoryToCurrent(categoryId, freshStatus);
+    if (freshStatus && syncCategoryToCurrent(categoryId, freshStatus)) {
+      setRepairs(previous => previous.filter(key => !key.startsWith(categoryId + ".")));
+    }
   };
 
   useEffect(() => {
@@ -367,7 +390,7 @@ export default function Home() {
     <ClientOnly>
       <div className="optimizer-app">
         <Header
-          onExport={() => { rememberTrigger(exportTriggerRef); setExportOpen(true); }}
+          onExport={() => { rememberTrigger(exportTriggerRef); setExportSaved(false); setExportOpen(true); }}
           onImport={openImport}
           onReset={() => { void requestPreset("balanced"); }}
           onRestore={() => {
@@ -416,19 +439,23 @@ export default function Home() {
           </Alert>
         ) : null}
         </AnimatedCollapse>
-        <AnimatedCollapse open={!!configError}>
-        {configError ? (
-          <Alert className="optimizer-app-notice" variant="destructive" role={configurationLocked ? "alert" : "status"}
-            actions={configurationLocked ? (
+        <AnimatedCollapse open={!!configError || !!savedV2Json}>
+        {configError || savedV2Json ? (
+          <Alert className="optimizer-app-notice" variant={configError ? "destructive" : "default"} role={configurationLocked ? "alert" : "status"}
+            actions={configurationLocked || savedV2Json ? (
               <>
-                <Button variant="outline" size="sm" onClick={openImport} disabled={interactionBusy}>导入有效配置</Button>
+                {savedV2Json ? (
+                  <Button variant="outline" size="sm" onClick={() => {
+                    rememberTrigger(exportTriggerRef); setExportSaved(true); setExportOpen(true);
+                  }}>导出原配置</Button>
+                ) : <Button variant="outline" size="sm" onClick={openImport} disabled={interactionBusy}>导入有效配置</Button>}
                 <Button variant="destructive" size="sm" disabled={interactionBusy} onClick={() => {
                   discardTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
                   setDiscardConfigOpen(true);
                 }}>放弃原配置</Button>
               </>
             ) : null}>
-            {configError}
+            {configError ?? "检测到旧版本保存的配置，已保留原始内容。当前仍使用本次会话的设置。"}
           </Alert>
         ) : null}
         </AnimatedCollapse>
@@ -513,6 +540,8 @@ export default function Home() {
                     config={config}
                     onTargetChange={updateTarget}
                     onCommandChange={updateCommand}
+                    onToggleRepair={key => setRepairs(previous => previous.includes(key)
+                      ? previous.filter(value => value !== key) : [...previous, key])}
                     onSyncCurrent={(categoryId) => { void handleCategorySync(categoryId); }}
                     systemStatus={systemStatus}
                     disabled={!configurationReady || interactionBusy}
@@ -524,9 +553,13 @@ export default function Home() {
           </main>
         </div>
         <Footer runtime={runtimeCapabilities} loading={runtimeLoading} />
-        <ExportDialog open={exportOpen} onOpenChange={setExportOpen} jsonContent={jsonContent} onReturnFocus={() => returnFocus(exportTriggerRef)} />
-        <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImport={importConfig} onReturnFocus={() => returnFocus(importTriggerRef)} />
-        <OptimizeDialog open={optimizeOpen} onOpenChange={setOptimizeOpen} config={config} preset={activePreset} hardware={hardware} onComplete={handleOptimizationComplete} onReturnFocus={() => returnFocus(optimizeTriggerRef)} />
+        <ExportDialog open={exportOpen} onOpenChange={setExportOpen} jsonContent={exportSaved && savedV2Json ? savedV2Json : jsonContent} onReturnFocus={() => returnFocus(exportTriggerRef)} />
+        <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImport={(json, confirm) => {
+          const result = importConfig(json, confirm);
+          if (result.status === "applied") setRepairs([]);
+          return result;
+        }} onReturnFocus={() => returnFocus(importTriggerRef)} />
+        <OptimizeDialog open={optimizeOpen} onOpenChange={setOptimizeOpen} config={config} preset={activePreset} hardware={hardware} review={executionReview} onComplete={handleOptimizationComplete} onReturnFocus={() => returnFocus(optimizeTriggerRef)} />
         <RestoreDialog open={restoreOpen} onOpenChange={setRestoreOpen} availability={restoreAvailability} onRefreshAvailability={refreshRestoreAvailability} onComplete={handleStatusRefreshComplete} onReturnFocus={() => returnFocus(restoreTriggerRef)} />
         <RuntimeLogDialog open={runtimeLogOpen} operationId={runtimeLogOperationId} onOpenChange={setRuntimeLogOpen} onReturnFocus={() => returnFocus(runtimeLogTriggerRef)} />
         <UninstallDialog open={uninstallOpen} onOpenChange={setUninstallOpen} availability={restoreAvailability} disabledReason={restoreDisabledReason} onRefreshAvailability={refreshRestoreAvailability} onComplete={handleStatusRefreshComplete} onReturnFocus={() => returnFocus(uninstallTriggerRef)} />
@@ -554,7 +587,10 @@ export default function Home() {
             <DialogFooter>
               <Button variant="outline" onClick={() => setPresetOpen(false)}>取消</Button>
               <Button onClick={() => {
-                if (pendingPreset) applyPreset(pendingPreset);
+                if (pendingPreset) {
+                  setRepairs([]);
+                  applyPreset(pendingPreset);
+                }
                 setPresetOpen(false);
               }}>应用预设</Button>
             </DialogFooter>
@@ -573,14 +609,14 @@ export default function Home() {
           >
             <DialogHeader>
               <DialogTitle>放弃原配置？</DialogTitle>
-              <DialogDescription>已保留的本地配置将被清除。系统状态读取成功后，软件会重新建立“当前”配置。</DialogDescription>
+              <DialogDescription>{savedV2Json ? "只清除旧版本保存的本地配置，本次会话中的设置会保留。" : "已保留的本地配置将被清除。系统状态读取成功后，软件会重新建立“当前”配置。"}</DialogDescription>
             </DialogHeader>
             <DialogFooter>
               <Button variant="outline" onClick={() => setDiscardConfigOpen(false)}>取消</Button>
               <Button variant="destructive" onClick={() => {
                 discardStoredConfig();
                 setDiscardConfigOpen(false);
-              }}>清除并重新读取</Button>
+              }}>{savedV2Json ? "清除原配置" : "清除并重新读取"}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

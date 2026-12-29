@@ -169,8 +169,21 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false });
     const appliedManifest = {
       ...changeManifest,
-      RegistryChanges: [{ Id: "registry-1", Sequence: 1, Status: "Applied" }],
+      RegistryChanges: [{ Id: "registry-1", Sequence: 1, Status: "Applied", Metadata: { Path: "HKLM:\\Software\\Example" } }],
     };
+    const userManifest = { ...appliedManifest, RegistryChanges: [{ ...appliedManifest.RegistryChanges[0], Metadata: { Path: "HKCU:\\Software\\Example" } }] };
+    fs.writeFileSync(changeManifestPath, JSON.stringify(userManifest));
+    assert.equal(app.getRestoreAvailability(restoreAvailabilityDirectory, "S-1-5-21-1").available, false);
+    fs.writeFileSync(changeManifestPath, JSON.stringify({ ...userManifest, SchemaVersion: 3, UserSid: "S-1-5-21-1" }));
+    assert.equal(app.getRestoreAvailability(restoreAvailabilityDirectory, "S-1-5-21-1").available, true);
+    assert.equal(app.getRestoreAvailability(restoreAvailabilityDirectory, "S-1-5-21-2").available, false);
+    const damaged = path.join(restoreAvailabilityDirectory, "changes_20260803_160000.json");
+    for (const owner of [undefined, "bad", null, "S-1-5-99999999999"]) {
+      fs.writeFileSync(damaged, JSON.stringify({ ...userManifest, SchemaVersion: 3, UserSid: owner }));
+      assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory, "S-1-5-21-1"),
+        { available: false, invalidCount: 1, code: "INVALID_RESTORE_HISTORY" });
+    }
+    fs.unlinkSync(damaged);
     fs.writeFileSync(changeManifestPath, JSON.stringify(appliedManifest), "utf8");
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: true });
     fs.writeFileSync(path.join(restoreAvailabilityDirectory, "changes_bad.json"), "not-json", "utf8");
@@ -186,7 +199,7 @@ test("backend safety behaviors", { timeout: 75_000 }, async (context) => {
     fs.writeFileSync(changeManifestPath, JSON.stringify({
       ...appliedManifest,
       Status: "Restored",
-      RegistryChanges: [{ Id: "registry-1", Sequence: 1, Status: "Restored" }],
+      RegistryChanges: [{ ...appliedManifest.RegistryChanges[0], Status: "Restored" }],
     }), "utf8");
     assert.deepEqual(app.getRestoreAvailability(restoreAvailabilityDirectory), { available: false });
 
@@ -528,7 +541,7 @@ test("a failed performance sample recovers with a new worker", async (context) =
     });
     workers.push(child);
     return child;
-  }, async () => {}, { intervalMs: 20 });
+  }, async child => { child.exitCode = 1; child.emit("close", 1); }, { intervalMs: 20 });
   context.after(() => monitor.close());
 
   const failure = monitor.read();
@@ -798,6 +811,95 @@ test("quick restoration keeps its result and log through another operation and a
   assert.equal(child.status, 0, child.stderr || child.error?.message);
 });
 
+test("an unconfirmed monitor stop blocks both automatic and manual replacement until exit", async () => {
+  for (const rejectStop of [true, false]) {
+    const workers = [];
+    const monitor = createPerformanceMonitor(() => {
+      const child = Object.assign(new EventEmitter(), { exitCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+      child.stdin.resume();
+      child.stdin.on("end", () => { child.exitCode = 0; child.emit("close"); });
+      workers.push(child);
+      return child;
+    }, async () => { if (rejectStop) throw Error("stop failed"); }, { intervalMs: 10 });
+    try {
+      const first = monitor.read();
+      workers[0].stdout.write("invalid\n");
+      await assert.rejects(first);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      await assert.rejects(monitor.refresh(), /did not stop/);
+      assert.equal(workers.length, 1);
+      workers[0].exitCode = 1;
+      workers[0].emit("close", 1);
+      const next = monitor.refresh();
+      assert.equal(workers.length, 2);
+      workers[1].stdout.write(JSON.stringify({ timestamp: "2026-12-29T00:00:00Z", memory: {}, cpu: {}, commit: {}, paging: {}, topProcesses: [] }) + "\n");
+      assert.equal((await next).timestamp, "2026-12-29T00:00:00Z");
+    } finally { await monitor.close(); }
+  }
+});
+
+test("only validated, unique review entries reach PowerShell", () => {
+  const { reviewedPlanArgs, buildScriptCommand } = require("./server");
+  const config = require("./public/presets/balanced.json");
+  const adapterGuids = ["11111111-2222-3333-4444-555555555555"];
+  const item = { key: "networkOptimization.disableNagle", current: null, repair: true, adapterGuids };
+  assert.deepEqual(reviewedPlanArgs({ config, reviewedItems: [item] }), ["-ReviewedPlan", JSON.stringify([item])]);
+  for (const reviewedItems of [undefined, [], [item, item], [{ ...item, key: "other.noSuchItem" }], [{ ...item, current: {} }],
+    [{ ...item, adapterGuids: undefined }], [{ ...item, adapterGuids: ["invalid"] }], [{ ...item, adapterGuids: [...adapterGuids, ...adapterGuids] }],
+    [{ ...item, key: "storageOptimization.disableSearchIndex" }], [{ ...item, repair: "true" }]]) {
+    assert.throws(() => reviewedPlanArgs({ config, reviewedItems }), { status: 400 });
+  }
+  const reviewedItems = Object.entries(config.categories).flatMap(([category, { items }]) =>
+    Object.entries(items).filter(([, value]) => "target" in value || value.execute).map(([id, value]) =>
+      ({ key: category + "." + id, current: value.target ?? false, repair: false, adapterGuids })));
+  const command = buildScriptCommand("main.ps1", ["-ConfigPath", "config.json", ...reviewedPlanArgs({ config, reviewedItems })]);
+  assert.ok(Buffer.from(command, "utf16le").toString("base64").length < 30000);
+});
+
+test("a PowerShell cleanup failure disables further mutations without locking the window", () => {
+  const result = spawnSync(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const events = require("node:events");
+    const { PassThrough } = require("node:stream");
+    require("node:child_process").spawn = (command) => {
+      const child = Object.assign(new events.EventEmitter(), {
+        pid: 123, exitCode: null, stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() { this.exitCode = 1; this.emit("close", 1); },
+      });
+      if (command.endsWith("taskkill.exe")) setImmediate(() => child.emit("close", 1));
+      return child;
+    };
+    const app = require("./server");
+    (async () => {
+      const runtime = await app.startServer({ port: 0, openBrowser: false, installShutdownHandlers: false });
+      try {
+        await assert.rejects(app.runPowerShell("fixture", 10), /cleanup failed/);
+        assert.equal(runtime.busy, false);
+        const response = await fetch(new URL("/api/quick-optimize", runtime.url), {
+          method: "POST", headers: { [app.SESSION_HEADER]: app.SESSION_TOKEN },
+        });
+        assert.equal(response.status, 503);
+        assert.match((await response.json()).error, /could not be stopped safely/);
+      } finally { await runtime.close(); }
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+  `], { cwd: __dirname, env: { ...process.env, WIN11OPT_TEST_MODE: "1" }, encoding: "utf8", windowsHide: true, timeout: 8000 });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+});
+
+test("shutdown closes stalled HTTP clients and still waits for resource cleanup", async () => {
+  const calls = [];
+  let complete;
+  const server = {
+    listening: true,
+    close(done) { calls.push("close"); complete = done; },
+    closeAllConnections() { calls.push("clients"); complete(); },
+  };
+  const close = require("./server").createCloseHandler(server, { close: async () => { calls.push("monitor"); } });
+  assert.equal(close(), close());
+  await close();
+  assert.deepEqual(calls, ["monitor", "close", "clients"]);
+});
+
 test("PowerShell descendant cleanup baseline", { timeout: 25_000 }, async () => {
   const app = require("./server");
   let descendantPid = null;
@@ -901,16 +1003,50 @@ test("quick cancellation cannot replace a worker's apply gate and restoration re
   await assert.rejects(readQuickRestorationStatus(reportPath), /Invalid/);
 });
 
-test("Mem Reduct reports a stop failure instead of returning success", async () => {
+test("Mem Reduct checks identity, closes gracefully and propagates failed stops", async () => {
   const app = require("./server");
-  const stub = [
-    "function Get-Process { [CmdletBinding()]param([int]$Id,[string]$Name) [PSCustomObject]@{SessionId=1;Id=123;HasExited=$false} }",
-    "function Stop-Process { [CmdletBinding()]param($InputObject,[switch]$Force) Write-Error 'fixture stop failure' }",
-  ].join("\n");
-  const result = await app.runPowerShell(`${stub}\n${app.STOP_MEM_REDUCT_COMMAND}`, POWERSHELL_TEST_TIMEOUT_MS);
-  assert.equal(result.code, 1);
-  assert.match(result.stderr, /fixture stop failure/);
-  assert.doesNotMatch(result.stdout, /Mem Reduct stopped/);
+  const script = path.resolve(__dirname, "../scripts/stop-mem-reduct.ps1");
+  const stub = String.raw`
+    $fixture = @{ Closed=$false; Forced=0; Asked=0; Probe=0 }
+    $mock = [PSCustomObject]@{
+      SessionId=1; Id=42; Handle=1; HasExited=$false
+      MainModule=@{ FileName='D:\Tools\memreduct.exe'; FileVersionInfo=@{ ProductName='Mem Reduct'; OriginalFilename='memreduct.exe'; CompanyName='Henry++' } }
+    }
+    $mock | Add-Member ScriptMethod CloseMainWindow { $fixture.Asked++; return $case -eq 'graceful' }
+    $mock | Add-Member ScriptMethod WaitForExit { param($ms) $fixture.Closed=$true; return $true }
+    $mock | Add-Member ScriptMethod Dispose {}
+    function Get-Process { [CmdletBinding()]param([int]$Id,[string]$Name)
+      if ($Id) { return [pscustomobject]@{SessionId=1} }
+      if (!$fixture.Closed) { return $mock }
+    }
+    function Get-CimInstance { [CmdletBinding()]param($ClassName,$Filter) return @{SessionId=1;ExecutablePath=$mock.MainModule.FileName} }
+    function Invoke-CimMethod { [CmdletBinding()]param($InputObject,$MethodName)
+      $fixture.Probe++
+      $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      if ($case -eq 'foreign' -or ($case -eq 'replaced' -and $fixture.Probe -gt 1)) { $owner='S-1-5-21-111-222-333-444' }
+      return @{ ReturnValue=0; Sid=$owner }
+    }
+    function Test-Path { param($LiteralPath) return $case -eq 'wrongPath' }
+    function Get-ItemProperty { [CmdletBinding()]param($LiteralPath) return @{InstallLocation='D:\Other'} }
+    function Stop-Process { [CmdletBinding()]param($InputObject,[switch]$Force)
+      $fixture.Forced++
+      if ($case -eq 'failed') { throw 'fixture stop failure' }
+      $fixture.Closed=$true
+    }
+    if ($case -eq 'otherApp') { $mock.MainModule.FileVersionInfo.CompanyName='Other' }
+  `;
+  for (const scenario of ["foreign", "otherApp", "wrongPath", "replaced", "graceful", "fallback", "failed"]) {
+    const command = "$case='" + scenario + "'\n" + stub + "\n" + app.buildScriptCommand(script)
+      .replace("exit $exitCode", "[Console]::Out.WriteLine('forced=' + $fixture.Forced + ' asked=' + $fixture.Asked); exit $exitCode");
+    const result = await app.runPowerShell(command, POWERSHELL_TEST_TIMEOUT_MS);
+    const success = ["graceful", "fallback"].includes(scenario);
+    assert.equal(result.code, success ? 0 : 1, scenario + ": " + result.stdout + result.stderr);
+    assert.ok(result.stdout.includes("forced=" + Number(["fallback", "failed"].includes(scenario))
+      + " asked=" + Number(["replaced", "graceful", "fallback", "failed"].includes(scenario))), result.stdout);
+    if (success) assert.match(result.stdout, /Mem Reduct stopped/);
+    else assert.doesNotMatch(result.stdout, /Mem Reduct stopped/);
+    if (scenario === "failed") assert.match(result.stdout, /fixture stop failure/);
+  }
 });
 
 test("portable publication validates before replacing the latest and removes only previous app variants", (context) => {

@@ -14,6 +14,7 @@ import { Play, CheckCircle, XCircle, Loader2, Terminal, RotateCcw } from "lucide
 import type { PresetConfig, PresetLevel } from "@/types/optimization";
 import type { HardwareInfo } from "@/types/hardware";
 import { saveSnapshot } from "@/lib/snapshots";
+import type { reviewedChanges } from "@/lib/presets";
 import { apiFetch } from "@/lib/api";
 import { getMutationErrorMessage } from "@/lib/api-errors";
 import { useWindowCloseBlock } from "@/hooks/use-window-close-block";
@@ -37,6 +38,7 @@ interface OptimizeDialogProps {
   config: PresetConfig;
   preset: PresetLevel;
   hardware: HardwareInfo;
+  review: ReturnType<typeof reviewedChanges>;
   onComplete?: (succeeded: boolean) => Promise<boolean>;
   onReturnFocus?: () => void;
 }
@@ -47,6 +49,7 @@ export function OptimizeDialog({
   config,
   preset,
   hardware,
+  review,
   onComplete,
   onReturnFocus,
 }: OptimizeDialogProps) {
@@ -80,7 +83,9 @@ export function OptimizeDialog({
     if (!operationId) return;
     pollInFlightRef.current = true;
     try {
-      const response = await apiFetch(`/api/status?operationId=${encodeURIComponent(operationId)}`);
+      const response = await apiFetch(`/api/status?operationId=${encodeURIComponent(operationId)}`, {
+        signal: AbortSignal.timeout(5_000),
+      });
       if (response.status === 409) {
         stopPolling();
         setError("本次优化的状态已失效，无法确认执行结果。");
@@ -174,7 +179,7 @@ export function OptimizeDialog({
   };
 
   const start = async (skipSnapshot = false) => {
-    if (startingRef.current || status?.running) return;
+    if (startingRef.current || status?.running || !review.length) return;
     startingRef.current = true;
     completionNotifiedRef.current = false;
     pollFailureCountRef.current = 0;
@@ -216,7 +221,8 @@ export function OptimizeDialog({
       const response = await apiFetch("/api/optimize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ config, operationId }),
+        signal: AbortSignal.timeout(15_000),
+        body: JSON.stringify({ config, operationId, reviewedItems: review.map(({ key, current, repair, adapterGuids }) => ({ key, current, repair, adapterGuids })) }),
       });
       if (!response.ok) {
         let message = "无法启动优化";
@@ -258,6 +264,7 @@ export function OptimizeDialog({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ restart: true }),
+        signal: AbortSignal.timeout(15_000),
       });
       if (!response.ok) throw new Error("无法安排重启");
       setRestartConfirmation(false);
@@ -281,9 +288,19 @@ export function OptimizeDialog({
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><Terminal className="size-5" /> 执行优化</DialogTitle>
-          <DialogDescription>使用当前配置执行优化，并在执行前保存配置快照。</DialogDescription>
+          <DialogDescription>仅执行清单中的项目，开始前将保存配置快照。</DialogDescription>
         </DialogHeader>
         <div className="min-w-0 space-y-4" aria-live="polite">
+          {!status && (
+            <ul aria-label="本次执行清单" className="max-h-[35vh] space-y-2 overflow-y-auto text-sm">
+              {review.map(item => (
+                <li key={item.key}>
+                  {item.name} · {item.from && !item.dependency ? `${item.from} → ` : ""}{item.label}{item.repair ? "（修复不一致）" : item.dependency ? "（联动检查）" : ""}
+                  {item.risk && <p className="text-destructive">高风险 · {item.risk}</p>}
+                </li>
+              ))}
+            </ul>
+          )}
           {error ? (
             <Alert variant="destructive">
               {error}

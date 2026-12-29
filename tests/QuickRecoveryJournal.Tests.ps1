@@ -32,6 +32,43 @@ try {
     . ([scriptblock]::Create($writeFunction.Extent.Text))
     $maximumJournalBytes = 1MB
 
+    foreach ($name in 'Write-QuickTargetPreimage','Restore-QuickTarget') {
+        $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $userSid = $sid
+    $session = [math]::Max(1, $self.SessionId)
+    $targets = [Collections.Generic.List[object]]::new()
+    $rowsWritten = 0
+    foreach ($index in 1..20) {
+        $entry = [pscustomobject]@{
+            Id = 10000 + $index; Name = 'fixture'; CreatedAt = 1
+            CpuPending = $true; MemoryPending = $true; RestoreError = $null
+            Target = [pscustomobject]@{ CpuApplied = $false; AppliedThreadCount = 0 }
+            Journal = Join-Path $directory "quick-optimization-$([guid]::NewGuid()).json.recovery"
+            Rows = @()
+        }
+        $entry.Target | Add-Member ScriptMethod RestoreCpuAdjustment { return $true }
+        $entry.Target | Add-Member ScriptMethod RestoreMemoryAdjustment { return $true }
+        $entry.Target | Add-Member ScriptMethod Dispose {}
+        $targets.Add($entry)
+        Write-QuickTargetPreimage $entry 0 0
+        $entry.Target.CpuApplied = $true
+        foreach ($tid in 1..8) {
+            Write-QuickTargetPreimage $entry $tid 1
+            $entry.Target.AppliedThreadCount++
+            $rowsWritten += $entry.Rows.Count
+            if ($entry.Rows.Count -ne ($tid + 1)) { throw 'Cross-process rows included in recovery journal' }
+        }
+    }
+    Assert-That ($rowsWritten -eq 880) 'Preimage serialization must scale by target with at most nine rows per file'
+    $other = [IO.File]::ReadAllText($targets[1].Journal)
+    Restore-QuickTarget 0 $false $true
+    $left = [IO.File]::ReadAllText($targets[0].Journal) | ConvertFrom-Json
+    Assert-That ($left.rows.Count -eq 1 -and $left.rows[0].tid -eq 0 -and [IO.File]::ReadAllText($targets[1].Journal) -ceq $other) 'Memory relief must retain CPU and leave other targets intact'
+    for ($index=$targets.Count - 1; $index -ge 0; $index--) { Restore-QuickTarget $index }
+    Assert-That ($targets.Count -eq 0 -and @(Get-ChildItem -LiteralPath $directory -File).Count -eq 0) 'Final recovery must remove all per-process journals'
+
     if ($self.SessionId -eq 0) {
         $interactiveJournal = Join-Path $directory "quick-optimization-$([Guid]::NewGuid()).json.recovery"
         $fixtureRow = [ordered]@{ pid = $self.Id; name = 'isolated fixture'; processCreatedAt = '1'; tid = 0; threadCreatedAt = '0' }

@@ -23,6 +23,7 @@ interface OptimizationItemProps {
   commandSelected?: boolean;
   onTargetChange: (target: TargetValue) => void;
   onCommandChange: (execute: boolean) => void;
+  onToggleRepair: () => void;
   systemStatus?: ItemStatus | null;
   disabled?: boolean;
   getDependencyBlock?: (target: TargetValue) => TargetDependencyBlock | undefined;
@@ -38,6 +39,7 @@ export function OptimizationItemRow({
   commandSelected = false,
   onTargetChange,
   onCommandChange,
+  onToggleRepair,
   systemStatus,
   disabled = false,
   getDependencyBlock,
@@ -68,7 +70,8 @@ export function OptimizationItemRow({
 
   const notApplicable = systemStatus?.applicable === false;
   const requiresAllowedTarget = item.control === "switch" || item.control === "select";
-  const unavailable = !notApplicable && (
+  const repairable = systemStatus?.available && !notApplicable && systemStatus.repairable && systemStatus.stateConsistent === false;
+  const unavailable = !repairable && !notApplicable && (
     !systemStatus?.available
     || systemStatus.stateConsistent === false
     || systemStatus.currentValue === null
@@ -232,6 +235,11 @@ export function OptimizationItemRow({
             </Select>
           ) : null}
 
+          {repairable && item.control !== "command" && (
+            <Button variant="outline" size="sm" disabled={disabled} onClick={onToggleRepair} aria-pressed={!!systemStatus.repairSelected}>
+              {systemStatus.repairSelected ? "取消修复" : "按目标修复"}
+            </Button>
+          )}
           {item.control === "command" ? (
             <Button
               size="sm"

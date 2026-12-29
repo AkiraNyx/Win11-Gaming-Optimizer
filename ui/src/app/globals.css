@@ -226,6 +226,17 @@
   .optimizer-category { padding: 24px; }
   .optimizer-actionbar-label { display: none; }
 }
+@media (min-width: 768px) {
+  .optimizer-sidebar { container: sidebar / size; }
+  /* Stacked notices can leave less than 300px for navigation in a 720px window. */
+  @container sidebar (max-height: 300px) {
+    .optimizer-sidebar-group { flex-basis: 106px; margin-top: 4px; padding-top: 4px; }
+    .optimizer-sidebar-heading { padding-bottom: 2px; }
+    .optimizer-navigation { flex-basis: 80px; min-height: 80px; }
+    .optimizer-hardware { margin-top: 4px; padding-block: 6px; min-height: 32px; }
+    .optimizer-log-button { padding-block: 6px; }
+  }
+}
 @media (max-width: 767px) {
   .optimizer-app { --optimizer-workspace-gutter: var(--ax-space-3); height: auto; min-height: 100dvh; overflow: visible; }
   .optimizer-header { padding: 0 12px; }

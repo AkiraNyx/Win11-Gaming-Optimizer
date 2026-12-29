@@ -33,8 +33,6 @@ $mutationAuthorized = $false
 $memoryQuery = $null
 $memoryRelieved = $false
 $recoveryStatus = [ordered]@{ outcome = 'restore-failed'; remaining = @() }
-$recoveryPath = $null
-$recoveryRows = @()
 $reportNamePattern = '^quick-optimization-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$'
 $maximumJournalBytes = 1MB
 $requestedReportPath = $ReportPath
@@ -246,7 +244,7 @@ function Invoke-QuickMemoryReclaim($Plan, $InitialLoad, $InitialPressure, [Actio
             [Win11Optimizer.QuickNative]::ForegroundWindowOwner() -eq $initialForeground) {
             $reclaim.fileCache = 'failed'
             try {
-                if ([Win11Optimizer.QuickNative]::TryFlushSystemFileCache($BeforeMutation)) { $reclaim.fileCache = 'flushed' }
+                if ([Win11Optimizer.QuickNative]::TryFlushSystemFileCache($initialForeground, $BeforeMutation)) { $reclaim.fileCache = 'flushed' }
             } catch [System.ComponentModel.Win32Exception] {
                 Write-QuickDiagnostic "Unable to flush the system file cache: $($_.Exception.Message)"
             }
@@ -268,21 +266,29 @@ function Invoke-QuickMemoryReclaim($Plan, $InitialLoad, $InitialPressure, [Actio
     return @{ Load = $load; MemoryPressure = $pressure.memoryPressure }
 }
 
+function Write-QuickTargetPreimage($Entry, [int]$ThreadId, [long]$ThreadCreatedAt) {
+    # Only this process's successfully changed handles and the pending setter need a preimage.
+    $count = [int]$Entry.Target.CpuApplied + $Entry.Target.AppliedThreadCount
+    $rows = @(if ($count) { $Entry.Rows[0..($count - 1)] })
+    $rows += [ordered]@{
+        pid = $Entry.Id; name = $Entry.Name; processCreatedAt = [string]$Entry.CreatedAt
+        tid = $ThreadId; threadCreatedAt = [string]$ThreadCreatedAt
+    }
+    Write-QuickRecoveryJournal $Entry.Journal $userSid $session $rows
+    $Entry.Rows = $rows
+}
+
 function Restore-QuickTarget([int]$Index, [bool]$Cpu = $true, [bool]$Memory = $true) {
     $entry = $targets[$Index]
     try {
         $cpuRestored = $Cpu -and $entry.CpuPending -and $entry.Target.RestoreCpuAdjustment()
         $memoryRestored = $Memory -and $entry.MemoryPending -and $entry.Target.RestoreMemoryAdjustment()
         if (!$cpuRestored -and !$memoryRestored) { return }
-        if ($recoveryPath -and $script:recoveryRows.Count -gt 0) {
-            $rows = @($script:recoveryRows | Where-Object {
-                if ($_.pid -ne $entry.Id -or $_.processCreatedAt -ne [string]$entry.CreatedAt) { $true }
-                elseif ($_.tid -eq 0) { !$cpuRestored }
-                else { !$memoryRestored }
-            })
-            if ($rows.Count -ne $script:recoveryRows.Count) {
-                Write-QuickRecoveryJournal $recoveryPath $userSid $session $rows
-                $script:recoveryRows = $rows
+        if ($entry.Rows.Count) {
+            $rows = @($entry.Rows | Where-Object { if ($_.tid -eq 0) { !$cpuRestored } else { !$memoryRestored } })
+            if ($rows.Count -ne $entry.Rows.Count) {
+                Write-QuickRecoveryJournal $entry.Journal $userSid $session $rows
+                $entry.Rows = $rows
             }
         }
         if ($cpuRestored) { $entry.CpuPending = $false }
@@ -431,18 +437,9 @@ try {
     }
     $plan = @($planResult.Entries | Sort-Object -Property @{ Expression = 'CpuShare'; Descending = $true }, @{ Expression = { $_.Process.WorkingSet }; Descending = $true })
     if ($plan.Count -gt 0) { $result.outcome = 'no-applicable-adjustment' }
-    $recoveryPath = "$ReportPath.recovery"
     $beforeRecord = [Action[int,long]]{
         param([int]$threadId, [long]$threadCreatedAt)
-        $rows = @($script:recoveryRows) + [ordered]@{
-            pid = $process.Id
-            name = $process.Name
-            processCreatedAt = [string]$process.CreatedAt
-            tid = $threadId
-            threadCreatedAt = [string]$threadCreatedAt
-        }
-        Write-QuickRecoveryJournal $recoveryPath $userSid $session $rows
-        $script:recoveryRows = $rows
+        Write-QuickTargetPreimage $targets[$lastTarget] $threadId $threadCreatedAt
         if ((Test-QuickReleaseRequested) -or $startup.Elapsed.TotalSeconds -ge 15) {
             throw 'Quick optimization startup ended before scheduling'
         }
@@ -499,9 +496,16 @@ try {
         $lastTarget = $targets.Count
         $targets.Add([pscustomobject]@{
             Id = $process.Id; Name = $process.Name; CreatedAt = $process.CreatedAt; Target = $target
+            Journal = Join-Path $dataDirectory "quick-optimization-$([guid]::NewGuid()).json.recovery"; Rows = @()
             CpuPending = $entry.Cpu; MemoryPending = $scheduleMemory; RestoreRequired = $false; RestoreError = $null
         })
-        $target.Apply($entry.Cpu, [int[]]$threads, $beforeMutation, $beforeRecord)
+        if (!$target.Apply($entry.Cpu, [int[]]$threads, $beforeMutation, $beforeRecord, $foreground)) {
+            $targets[$lastTarget].RestoreRequired = $true
+            Restore-QuickTarget $lastTarget
+            if ($targets.Count -gt $lastTarget) { throw 'Unable to restore interrupted scheduling' }
+            $lastForeground = 0
+            continue
+        }
         if ($entry.Cpu -ne $target.CpuApplied -or $scheduleMemory -ne $target.MemoryApplied) {
             Restore-QuickTarget $lastTarget (!$target.CpuApplied) (!$target.MemoryApplied)
         }

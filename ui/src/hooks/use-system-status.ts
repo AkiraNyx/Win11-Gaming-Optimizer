@@ -30,7 +30,7 @@ export function useSystemStatus(): UseSystemStatusResult {
     setLoading(true);
 
     try {
-      const response = await apiFetch("/api/status/all", { signal: controller.signal });
+      const response = await apiFetch("/api/status/all", { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(70_000)]) });
       if (!response.ok) throw new Error("API unavailable");
       const data = await response.json() as SystemStatus;
       if (requestId !== requestIdRef.current) return null;

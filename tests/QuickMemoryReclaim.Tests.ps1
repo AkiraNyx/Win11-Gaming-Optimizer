@@ -38,8 +38,9 @@ namespace Win11Optimizer {
             return true;
         }
 
-        public static bool TryFlushSystemFileCache(Action beforeMutation) {
+        public static bool TryFlushSystemFileCache(int expectedForeground, Action beforeMutation) {
             beforeMutation();
+            if (ForegroundWindowOwner() != expectedForeground) return false;
             CacheCalls++;
             return CacheResult;
         }

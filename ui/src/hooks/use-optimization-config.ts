@@ -9,6 +9,7 @@ import {
   createCurrentConfig,
   generatePresetConfig,
   getCommandExecution,
+  getItemTarget,
   migrateLegacyV1Config,
   resolveSyncedActivePreset,
   setCommandExecution,
@@ -24,6 +25,8 @@ interface OptimizationState {
   config: PresetConfig;
   activePreset: PresetLevel;
   awaitingCurrent: boolean;
+  pendingCurrent?: string[];
+  savedV2Json?: string;
   pendingLegacyConfig?: unknown;
   preserveStoredConfig?: boolean;
   configError?: string;
@@ -44,12 +47,14 @@ function fallbackState(): OptimizationState {
   return { config: balanced, activePreset: "current", awaitingCurrent: true };
 }
 
-function clearStoredConfig(): void {
-  if (typeof window === "undefined") return;
+function clearStoredConfig(expected?: string): boolean {
+  if (typeof window === "undefined") return false;
   try {
+    if (expected && localStorage.getItem(STORAGE_KEY) !== expected) return false;
     localStorage.removeItem(STORAGE_KEY);
+    return true;
   } catch {
-    // Storage restrictions do not prevent using the in-memory configuration.
+    return false;
   }
 }
 
@@ -74,8 +79,7 @@ function loadSavedState(): OptimizationState {
     const parsed = JSON.parse(saved) as unknown;
     const current = validateConfig(parsed);
     if (current.valid && current.config) {
-      clearStoredConfig();
-      return fallbackState();
+      return { ...fallbackState(), savedV2Json: saved };
     }
 
     const legacy = validateLegacyV1Config(parsed);
@@ -102,7 +106,7 @@ function loadSavedState(): OptimizationState {
 }
 
 export function useOptimizationConfig(systemStatus?: SystemStatus) {
-  const [{ config, activePreset, awaitingCurrent, pendingLegacyConfig, preserveStoredConfig, configError }, setState] = useState<OptimizationState>(loadSavedState);
+  const [{ config, activePreset, awaitingCurrent, pendingLegacyConfig, preserveStoredConfig, savedV2Json, configError }, setState] = useState<OptimizationState>(loadSavedState);
   const [categorySyncError, setCategorySyncError] = useState<CategorySyncError | null>(null);
   const configurationLocked = !!pendingLegacyConfig || !!preserveStoredConfig;
 
@@ -228,11 +232,13 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
       }));
       return false;
     }
-    setState({
+    setState(previous => ({
+      savedV2Json: previous.savedV2Json,
       config: current.config,
       activePreset: "current",
+      pendingCurrent: current.pendingCurrent,
       awaitingCurrent: false,
-    });
+    }));
     return true;
   }, [config, configurationLocked]);
 
@@ -240,6 +246,24 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
     if (!awaitingCurrent || configurationLocked || !systemStatus || Object.keys(systemStatus).length === 0) return;
     mergeSystemStatus(systemStatus);
   }, [awaitingCurrent, configurationLocked, mergeSystemStatus, systemStatus]);
+
+  // A placeholder in Current is not a requested change when a device becomes available.
+  useEffect(() => {
+    if (!systemStatus) return;
+    setState(previous => {
+      if (!previous.pendingCurrent?.length) return previous;
+      let next = previous.config;
+      const pendingCurrent = previous.pendingCurrent.filter(key => {
+        const [category, id] = key.split(".");
+        const item = systemStatus[category]?.[id];
+        if (!item?.available || item.applicable === false || item.stateConsistent === false || item.currentValue === null) return true;
+        next = setItemTarget(next, category, id, item.currentValue);
+        return getItemTarget(next, category, id) !== item.currentValue;
+      });
+      if (pendingCurrent.length === previous.pendingCurrent.length) return previous;
+      return { ...previous, config: next, pendingCurrent };
+    });
+  }, [systemStatus]);
 
   const applyPreset = useCallback((preset: PresetLevel, status?: SystemStatus) => {
     if (preset === "custom") return;
@@ -252,7 +276,7 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
       setState((previous) => keepStoredConfigLocked(previous));
       return;
     }
-    setState({ config: generatePresetConfig(preset), activePreset: preset, awaitingCurrent: false });
+    setState(previous => ({ savedV2Json: previous.savedV2Json, config: generatePresetConfig(preset), activePreset: preset, awaitingCurrent: false }));
   }, [configurationLocked, mergeSystemStatus]);
 
   const importConfig = useCallback((json: string, confirmLegacy = false): ImportConfigResult => {
@@ -263,30 +287,16 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
       return { status: "error", error: "配置文件不是有效的 JSON" };
     }
 
-    const current = validateConfig(parsed);
-    if (current.valid && current.config) {
-      clearStoredConfig();
-      setState({ config: current.config, activePreset: current.config.preset, awaitingCurrent: false });
-      return { status: "applied" };
-    }
-
     const legacy = validateLegacyV1Config(parsed);
-    if (!legacy.valid) {
-      return {
-        status: "error",
-        error: `配置文件无效：${current.errors.slice(0, 3).join("；")}`,
-      };
-    }
-
     const result = convertConfig(parsed, systemStatus);
     if (!result.success) {
       return {
         status: "error",
-        error: `旧版配置迁移失败，原文件未被修改：${result.errors.slice(0, 3).join("；")}`,
+        error: `${legacy.valid ? "旧版配置迁移失败，原文件未被修改" : "配置文件无效"}：${result.errors.slice(0, 3).join("；")}`,
       };
     }
-    const summary = countChanges(result.config, systemStatus);
-    if (!confirmLegacy) {
+    if (legacy.valid && !confirmLegacy) {
+      const summary = countChanges(result.config, systemStatus);
       return {
         status: "preview",
         changed: summary.changed,
@@ -294,10 +304,10 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
         unavailable: summary.unavailable,
       };
     }
-    clearStoredConfig();
-    setState({ config: result.config, activePreset: result.config.preset, awaitingCurrent: false });
+    if (!savedV2Json) clearStoredConfig();
+    setState({ savedV2Json, config: result.config, activePreset: result.config.preset, awaitingCurrent: false });
     return { status: "applied" };
-  }, [systemStatus]);
+  }, [systemStatus, savedV2Json]);
 
   const resetExecutedCommands = useCallback(() => {
     setState((previous) => {
@@ -319,9 +329,12 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
   }, []);
 
   const discardStoredConfig = useCallback(() => {
-    clearStoredConfig();
-    setState(fallbackState());
-  }, []);
+    if (!clearStoredConfig(savedV2Json)) {
+      setState(previous => ({ ...previous, configError: "原配置已发生变化或无法清除，请重新读取后再试。" }));
+      return;
+    }
+    setState(previous => previous.savedV2Json ? { ...previous, savedV2Json: undefined } : fallbackState());
+  }, [savedV2Json]);
 
   const changes = countChanges(config, systemStatus);
   return {
@@ -334,6 +347,7 @@ export function useOptimizationConfig(systemStatus?: SystemStatus) {
     importConfig,
     resetExecutedCommands,
     discardStoredConfig,
+    savedV2Json,
     changes,
     configError,
     categorySyncError,

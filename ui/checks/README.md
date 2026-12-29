@@ -6,7 +6,7 @@ The check uses an existing Playwright installation and Microsoft Edge (channel `
 
 Set `EDGE_EXECUTABLE_PATH` when the existing Edge executable is not in Playwright's default channel location. The original 19 groups are retained. Additional checks cover seconds-based production motion tokens and exit duration, risk/preset payload retention, category scroll reset, theme reload/storage failures, and all-category/log access with corrupt configuration plus status/permission errors.
 
-The complete suite now contains 45 groups. Its additional modules cover embedded dialog background isolation and focus return, state-dependent focus recovery, asynchronous import/copy feedback, titlebar and row/log hover corners, interrupted category/collapse/resize/theme motion, and reduced-motion changes while running. These fixture checks do not exercise real Windows optimization or recovery.
+The suite also checks opt-in repairs, DEP warnings on imported configurations, the exact execution request after a snapshot failure, dialog focus, asynchronous import/copy feedback, and interrupted motion. The Windows build workflow runs both the Edge and Electron checks and uploads screenshots on failure. All system changes are simulated.
 
 `node checks/electron-ui.mjs` opens an isolated Electron test window with the real preload/startup files, then closes it after verification. Set `ELECTRON_EXECUTABLE_PATH` to an existing Electron runtime. This harness never starts the optimizer main process or PowerShell service; its two static loopback previews return read-only fixtures. It verifies startup/error styling, focus, native theme writes, different localhost ports and an Electron restart. Artifacts go to `work/arinox-ui-fixes/native-check/`.
 

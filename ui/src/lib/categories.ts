@@ -63,6 +63,8 @@ const boostModeOptions = [
   { value: 2, label: "极速" },
   { value: 3, label: "高效启用" },
   { value: 4, label: "高效极速" },
+  { value: 5, label: "积极且有保障" },
+  { value: 6, label: "高效、积极且有保障" },
 ] as const satisfies readonly OptimizationOption[];
 
 const pcieLpmOptions = [
@@ -270,7 +272,7 @@ export const categories: OptimizationCategory[] = [
     items: [
       { id: "disableLastAccess", name: "最后访问时间戳策略", description: "设置 NTFS 最后访问时间戳行为值", safetyLevel: "conservative", control: "select", options: fsutilBehaviorOptions },
       { id: "disableDot3Name", name: "8.3 短文件名策略", description: "设置 NTFS 8.3 短文件名行为值", safetyLevel: "conservative", control: "select", options: fsutilBehaviorOptions },
-      { id: "optimizePagefile", name: "页面文件管理", description: "设置页面文件的管理方式", safetyLevel: "conservative", control: "select", options: pagefileOptions },
+      { id: "optimizePagefile", name: "页面文件管理", description: "设置页面文件的管理方式", safetyLevel: "extreme", control: "select", options: pagefileOptions, transitionWarnings: transition("disabled", "关闭分页文件会删除现有分页文件配置并降低系统提交上限。内存紧张时，应用可能无法分配内存或意外退出。", "high") },
       { id: "disableSearchIndex", name: "Windows 搜索索引", description: "此状态已由 Windows Search 服务统一管理", safetyLevel: "balanced", control: "diagnostic" },
       { id: "disableNtfsLog", name: "NTFS USN 日志", description: "仅显示日志状态；不支持自动删除", safetyLevel: "extreme", control: "diagnostic" },
       { id: "disableHibernation", name: "休眠", description: "控制休眠和休眠文件", safetyLevel: "extreme", control: "switch", options: booleanOptions, transitionWarnings: transition(false, "关闭休眠后将无法使用休眠和混合睡眠，并会影响快速启动。", "high") },
@@ -380,7 +382,12 @@ export const categories: OptimizationCategory[] = [
     items: [
       { id: "defenderExclusions", name: "游戏目录 Defender 排除项", description: "将检测到的游戏目录加入 Defender 排除项", safetyLevel: "conservative", control: "command", transitionWarnings: transition(true, "加入 Defender 排除项的目录不会被常规实时扫描。", "high") },
       { id: "optimizeScanSchedule", name: "仅空闲时扫描", description: "控制 Defender 计划扫描是否只在系统空闲时运行", safetyLevel: "balanced", control: "switch", options: booleanOptions },
-      { id: "optimizeDEP", name: "DEP 模式", description: "设置数据执行保护范围", safetyLevel: "extreme", control: "select", options: depOptions, transitionWarnings: transition("OptIn", "仅保护系统程序会降低其他程序获得的 DEP 保护。", "high") },
+      { id: "optimizeDEP", name: "DEP 模式", description: "设置数据执行保护范围", safetyLevel: "extreme", control: "select", options: depOptions, transitionWarnings: [
+        ...transition("OptIn", "仅保护系统程序会降低其他程序获得的 DEP 保护。", "high"),
+        ...transition("AlwaysOff", "始终关闭 DEP 会取消数据执行保护，增加应用受到攻击的风险。", "high"),
+        ...transition("OptOut", "允许应用例外会缩小 DEP 的保护范围。", "high", "AlwaysOn"),
+        ...transition("systemDefault", "恢复系统默认值可能缩小 DEP 的保护范围。", "high", "AlwaysOn"),
+      ] },
       { id: "reduceMitigations", name: "CPU 漏洞缓解", description: "设置 Spectre/Meltdown 等 CPU 漏洞缓解策略", safetyLevel: "extreme", control: "select", options: mitigationOptions, transitionWarnings: transition("reduced", "降低 CPU 漏洞缓解会暴露已知的处理器安全风险。", "high") },
     ],
   },

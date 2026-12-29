@@ -175,6 +175,9 @@ async function createMainWindow() {
   mainWindow = window;
   closeBlocked = false;
   configureWebContents(window);
+  window.webContents.on("render-process-gone", () => {
+    if (mainWindow === window) closeBlocked = false;
+  });
 
   window.on("close", (event) => {
     if (isCloseBlocked()) event.preventDefault();

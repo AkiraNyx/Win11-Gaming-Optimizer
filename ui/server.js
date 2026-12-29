@@ -697,6 +697,7 @@ async function detectRuntimeInfo() {
     "$os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop",
     "$result = [ordered]@{",
     "Administrator = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    "UserSid = $identity.User.Value",
     "CommonApplicationData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)",
     "OperatingSystem = [ordered]@{ Caption = [string]$os.Caption; Version = [string]$os.Version; BuildNumber = [string]$os.BuildNumber; ProductType = [int]$os.ProductType }",
     "}",
@@ -712,6 +713,7 @@ async function detectRuntimeInfo() {
   }
   return {
     administrator: parsed.Administrator === true,
+    userSid: parsed.UserSid,
     commonApplicationData: String(parsed.CommonApplicationData || "").trim(),
     operatingSystem: parsed.OperatingSystem,
   };
@@ -787,6 +789,7 @@ function initializeRuntime(options = {}) {
 
     runtimeState = {
       state: "ready",
+      userSid: detected.userSid,
       administrator: detected.administrator === true,
       secureRuntime,
       supportedWindows11,
@@ -961,22 +964,6 @@ function describeQuickMemoryReclaim(reclaim) {
     `System samples (before → after → follow-up): available RAM ${series("availableBytes")}; commit charge ${series("commitChargeBytes")}; resident file cache ${series("fileCacheResidentBytes")}. Available RAM drop at follow-up: ${formatQuickMemoryMiB(rebound)}.`,
   ];
 }
-
-const STOP_MEM_REDUCT_COMMAND = [
-  "$ErrorActionPreference = 'Stop'",
-  "try {",
-  "  $session = (Get-Process -Id $PID).SessionId",
-  "  $processes = @(Get-Process -Name 'MemReduct' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)",
-  "  foreach ($process in $processes) {",
-  "    if (!$process.HasExited) {",
-  "      try { Stop-Process -InputObject $process -Force -ErrorAction Stop } catch { if (!$process.HasExited) { throw } }",
-  "    }",
-  "    if (!$process.WaitForExit(5000)) { throw 'Timed out waiting for Mem Reduct to stop.' }",
-  "  }",
-  "  if (@(Get-Process -Name 'MemReduct' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session).Count) { throw 'Mem Reduct is still running.' }",
-  "  [Console]::Out.WriteLine('Mem Reduct stopped'); exit 0",
-  "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
-].join("\n");
 
 async function readQuickWorkerFile(filename, limit) {
   const file = await fs.promises.open(filename, "r").catch((error) => {
@@ -1307,6 +1294,35 @@ async function serveStatic(req, res, url) {
   }
 }
 
+function reviewedPlanArgs({ config, reviewedItems }) {
+  if (!Array.isArray(reviewedItems) || !reviewedItems.length) throw new HttpError(400, "Missing optimization review");
+  const seen = new Set();
+  const plan = reviewedItems.map(entry => {
+    const { key, current, repair } = entry ?? {};
+    if (typeof key !== "string" || !/^[a-zA-Z0-9]+\.[a-zA-Z0-9]+$/.test(key) || seen.has(key)
+      || typeof repair !== "boolean" || !(current === null || typeof current === "boolean" || Number.isFinite(current)
+        || (typeof current === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(current)))) {
+      throw new HttpError(400, "Invalid optimization review");
+    }
+    seen.add(key);
+    const [category, id] = key.split(".");
+    const item = config.categories[category]?.items?.[id];
+    if (!item || !(Object.hasOwn(item, "target") || item.execute === true)) throw new HttpError(400, "Unknown reviewed item");
+    if (category === "networkOptimization" && ["optimizeDns", "disableNagle", "disableNicPowerSave"].includes(id)) {
+      const guids = entry.adapterGuids;
+      if (!Array.isArray(guids) || !guids.length || !guids.every(guid =>
+        typeof guid === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(guid)
+        && guid !== "00000000-0000-0000-0000-000000000000")
+        || new Set(guids.map(guid => guid.toLowerCase())).size !== guids.length) {
+        throw new HttpError(400, "Invalid adapter review");
+      }
+      return { key, current, repair, adapterGuids: guids };
+    }
+    return { key, current, repair };
+  });
+  return ["-ReviewedPlan", JSON.stringify(plan)];
+}
+
 function validateSnapshotBody(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Invalid snapshot");
   if (typeof body.timestamp !== "string" || Number.isNaN(Date.parse(body.timestamp))) throw new HttpError(400, "Invalid timestamp");
@@ -1377,7 +1393,7 @@ function hasUnrestoredManifestRecords(manifest) {
   return unrestored;
 }
 
-function getRestoreAvailability(dataDirectory = CONFIG_DIR) {
+function getRestoreAvailability(dataDirectory = CONFIG_DIR, userSid = runtimeState.userSid) {
   if (!fs.existsSync(dataDirectory)) return { available: false };
 
   const entries = fs.readdirSync(dataDirectory, { withFileTypes: true });
@@ -1387,6 +1403,18 @@ function getRestoreAvailability(dataDirectory = CONFIG_DIR) {
     if (!entry.isFile() || !CHANGES_FILE_PATTERN.test(entry.name)) continue;
     try {
       const manifest = JSON.parse(fs.readFileSync(path.join(dataDirectory, entry.name), "utf8"));
+      if (![2, 3].includes(manifest?.SchemaVersion)) throw new Error("Unsupported history version");
+      if (Object.hasOwn(manifest, "UserSid")) {
+        const sid = manifest.UserSid;
+        if (!userSid || typeof sid !== "string" || !/^S-1-(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*)){1,15}$/.test(sid)
+          || sid.split("-").slice(2).some((part, index) => Number(part) > (index ? 0xffffffff : 0xffffffffffff))) {
+          throw new Error("Invalid history owner");
+        }
+        if (sid !== userSid) continue;
+      } else if (Number(manifest.SchemaVersion) === 2) {
+        const records = [...(manifest.RegistryChanges ?? []), ...(manifest.Changes ?? [])];
+        if (records.some(record => !/^HKLM:\\/i.test(record?.Metadata?.Path))) continue;
+      } else throw new Error("Missing history owner");
       if (hasUnrestoredManifestRecords(manifest)) available = true;
     } catch {
       invalidCount++;
@@ -1534,7 +1562,7 @@ async function handleAPI(req, res, url, monitor) {
     try {
       const result = body.action === "wslShutdown"
         ? await runNative(WSL_EXE, ["--shutdown"], 30_000)
-        : await runPowerShell(STOP_MEM_REDUCT_COMMAND, 30_000);
+        : await runPS(path.join(SCRIPTS_DIR, "stop-mem-reduct.ps1"), [], 30_000);
       appendLog(...result.stdout.split(/\r?\n/).filter(Boolean));
       if (result.stderr) appendLog(...result.stderr.split(/\r?\n/).filter(Boolean).map((line) => `[ERR] ${line}`));
       const successMessage = body.action === "wslShutdown" ? "WSL and Docker resources stopped" : "Mem Reduct stopped";
@@ -1579,6 +1607,7 @@ async function handleAPI(req, res, url, monitor) {
     if (!validation.valid) throw new HttpError(400, `Invalid config: ${validation.errors.slice(0, 5).join("; ")}`);
     normalizeOperationId(body.operationId);
     assertMutationRuntime();
+    const scope = reviewedPlanArgs(body);
     const operation = beginOperation("optimize", "Starting optimization...", body.operationId);
     if (!operation) throw new HttpError(409, `Another operation is running: ${activeOperation.name}`);
 
@@ -1589,7 +1618,7 @@ async function handleAPI(req, res, url, monitor) {
       appendLog(`Configuration saved: ${configFile}`);
       const mainScript = path.join(SCRIPTS_DIR, "main.ps1");
       const processPromise = runPowerShell(
-        buildScriptCommand(mainScript, ["-ConfigPath", configFile, "-AutoConfirm", "-LogDir", CONFIG_DIR]),
+        buildScriptCommand(mainScript, ["-ConfigPath", configFile, "-AutoConfirm", "-LogDir", CONFIG_DIR, ...scope]),
         OPTIMIZE_TIMEOUT_MS,
         {
           onStdout: (text) => {
@@ -1758,7 +1787,7 @@ function createServer(monitor = createPerformanceMonitor(spawnPerformanceWorker,
       json(res, status, { error: error.message || "Internal server error" });
     });
   });
-  return server.once("close", () => { void monitor.close(); });
+  return server.once("close", () => { void monitor.close().catch(error => console.error("[monitor]", error)); });
 }
 
 function openBrowser(sessionUrl) {
@@ -1786,6 +1815,8 @@ function createCloseHandler(server, monitor) {
     const closeServer = server.listening
       ? new Promise((resolve, reject) => {
         server.close((error) => error ? reject(error) : resolve());
+        // A stalled local HTTP client must not keep the desktop app open.
+        server.closeAllConnections();
       })
       : Promise.resolve();
     closePromise = Promise.allSettled([closeServer, closeMonitor, terminateAllPowerShellTrees(), requestQuickRestoration(quickOptimizationWorker)])
@@ -1862,7 +1893,7 @@ function startServer(options = {}) {
       if (shouldOpenBrowser && !openBrowser(sessionUrl)) console.log(`  Open this session URL:\n  ${sessionUrl}`);
       console.log("");
       resolve({ server, port: actualPort, url: sessionUrl, sessionToken: SESSION_TOKEN, close,
-        get busy() { return activeOperation !== null || cleanupFailure !== null; },
+        get busy() { return activeOperation !== null; },
       });
     });
   });
@@ -1913,9 +1944,9 @@ module.exports = {
   recoverQuickOptimizationAtStartup,
   requestQuickRestoration,
   retryRuntimeInitialization,
-  STOP_MEM_REDUCT_COMMAND,
   spawnQuickOptimizationWorker,
   resolveChangesFile,
+  reviewedPlanArgs,
   runQuickOptimization,
   runPowerShell,
   runSingleFlight,

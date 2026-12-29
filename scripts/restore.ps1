@@ -52,7 +52,8 @@ function Get-LatestChangeManifestPath {
         $_.Name -match '^changes_\d{8}_\d{6}(?:_[0-9a-f]{8})?\.json$'
     })) {
         try {
-            $manifest = Read-OptimizationChangeManifest -Path $file.FullName
+            $manifest = Read-OptimizationChangeManifest -Path $file.FullName -SkipOtherUsers
+            if (-not $manifest) { continue }
             $restoreState = Get-OptimizationManifestRestoreState -Manifest $manifest
             if ($restoreState.State -eq "Inconsistent") {
                 throw "The session is marked Restored, but $($restoreState.UnrestoredCount) record(s) still require review"
@@ -72,7 +73,12 @@ function Get-LatestBackupManifestPath {
     return Get-ChildItem -LiteralPath $outputDirectory -Directory -Filter "backup_*" -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTimeUtc -Descending |
         ForEach-Object { Join-Path $_.FullName "backup_manifest.json" } |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Where-Object {
+            if (Test-Path -LiteralPath $_ -PathType Leaf) {
+                Assert-TrustedBackupStorage -BackupPath $_ | Out-Null
+                $null -ne (Read-OptimizationBackupManifest -BackupPath $_ -SkipOtherUsers)
+            }
+        } |
         Select-Object -First 1
 }
 

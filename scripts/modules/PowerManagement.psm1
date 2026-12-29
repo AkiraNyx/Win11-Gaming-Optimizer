@@ -11,7 +11,7 @@ function Enable-TrackedUltimatePerformancePlan {
     $listResult = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/list")
     $targetGuid = $null
     foreach ($line in @($listResult.Output)) {
-        if ($line.ToString() -like "*$planName*") {
+        if ($line.ToString() -match "\($([regex]::Escape($planName))\)\s*\*?\s*$") {
             $targetGuid = Get-GuidFromText -InputObject $line
             if ($targetGuid) { break }
         }
@@ -19,14 +19,12 @@ function Enable-TrackedUltimatePerformancePlan {
 
     if (-not $targetGuid) {
         $targetGuid = [guid]::NewGuid().ToString()
-        $createId = Register-OptimizationChange -Kind "PowerSchemeCreated" -Target $targetGuid -OriginalValue $null -NewValue $planName -OriginalExists $false -Description "Create optimizer power scheme"
+        $creation = @{ CreatedFingerprint = $null }
+        $createId = Register-OptimizationChange -Kind "PowerSchemeCreated" -Target $targetGuid -OriginalValue $null -NewValue $planName -OriginalExists $false -Metadata $creation -Description "Create optimizer power scheme"
         Complete-TrackedOperation -ChangeId $createId -Action {
             Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/duplicatescheme", $templateGuid, $targetGuid) | Out-Null
             Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/changename", $targetGuid, $planName) | Out-Null
-            $updatedList = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/list")
-            if (-not ((@($updatedList.Output) | ForEach-Object { $_.ToString() }) -join "`n" -match [regex]::Escape($targetGuid))) {
-                throw "Power scheme verification failed after creation: $targetGuid"
-            }
+            $creation.CreatedFingerprint = Get-OptimizerSchemeFingerprint $targetGuid
         }
     }
 

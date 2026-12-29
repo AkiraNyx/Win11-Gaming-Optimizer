@@ -274,8 +274,9 @@ namespace Win11Optimizer {
             }
         }
 
-        public static bool TryFlushSystemFileCache(Action beforeMutation) {
+        public static bool TryFlushSystemFileCache(int expectedForeground, Action beforeMutation) {
             if (beforeMutation == null) throw new ArgumentNullException("beforeMutation");
+            if (expectedForeground <= 0 || ForegroundWindowOwner() != expectedForeground) return false;
             Luid quotaPrivilege;
             if (!LookupPrivilegeValue(null, "SeIncreaseQuotaPrivilege", out quotaPrivilege))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -294,6 +295,7 @@ namespace Win11Optimizer {
                     if (error != 0) throw new Win32Exception(error);
                     beforeMutation();
                     var flush = new UIntPtr(UIntPtr.Size == 8 ? UInt64.MaxValue : UInt32.MaxValue);
+                    if (ForegroundWindowOwner() != expectedForeground) return false;
                     if (!SetSystemFileCacheSize(flush, flush, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
                     return true;
                 } finally {
@@ -407,6 +409,7 @@ namespace Win11Optimizer {
             public bool Alive { get { return WaitForSingleObject(handle, 0) == WaitTimeout; } }
             public bool CpuApplied { get; private set; }
             public bool MemoryApplied { get; private set; }
+            public int AppliedThreadCount { get { return memoryThreads.Count; } }
 
             private Target(SafeProcessHandle handle, int pid) { this.handle = handle; this.pid = pid; }
 
@@ -434,13 +437,24 @@ namespace Win11Optimizer {
             }
 
             public void Apply(bool cpu, int[] threadIds, Action beforeMutation, Action<int, long> beforeRecord) {
-                if (!Alive) return;
+                if (pid != GetCurrentProcessId()) throw new InvalidOperationException("External scheduling requires the current foreground owner.");
+                Apply(cpu, threadIds, beforeMutation, beforeRecord, 0);
+            }
+
+            private bool CanAdjust(int expectedForeground) {
+                if (expectedForeground == 0) return pid == GetCurrentProcessId();
+                return ForegroundWindowOwner() == expectedForeground;
+            }
+
+            public bool Apply(bool cpu, int[] threadIds, Action beforeMutation, Action<int, long> beforeRecord, int expectedForeground) {
+                if (!Alive || expectedForeground == pid) return false;
                 PowerState power;
                 if (cpu && IsCpuSystemManaged()) {
                     var eco = new PowerState { Version = 1, Control = ExecutionSpeed, State = ExecutionSpeed };
                     if (beforeMutation != null) beforeMutation();
                     if (beforeRecord != null) beforeRecord(0, 0);
                     if (Alive && IsCpuSystemManaged()) {
+                        if (!CanAdjust(expectedForeground)) return false;
                         changedCpu = WritePower(handle, ProcessPowerThrottling, ref eco, 12);
                         CpuApplied = changedCpu && ReadPowerState(handle, out power) && power.Control == eco.Control && power.State == eco.State;
                         if (changedCpu && !CpuApplied) throw new InvalidOperationException("Unable to verify process EcoQoS");
@@ -448,6 +462,7 @@ namespace Win11Optimizer {
                 }
                 // Process memory priority is inherited by new children. Live thread hints stay on their original threads.
                 foreach (int tid in threadIds) {
+                    if (memoryThreads.Count >= 8) break;
                     SafeWaitHandle thread = OpenThread(ThreadAccess, false, tid);
                     try {
                         uint value = BelowNormalMemory;
@@ -458,6 +473,7 @@ namespace Win11Optimizer {
                         if (beforeMutation != null) beforeMutation();
                         if (beforeRecord != null) beforeRecord(tid, created.Ticks);
                         if (!Alive || ReadThreadMemory(thread) != NormalMemory) continue;
+                        if (!CanAdjust(expectedForeground)) return false;
                         if (!SetThreadInformation(thread, ThreadMemoryPriority, ref value, 4)) continue;
                         memoryThreads.Add(thread);
                         MemoryApplied = ReadThreadMemory(thread) == value;
@@ -465,6 +481,7 @@ namespace Win11Optimizer {
                         if (!MemoryApplied) throw new InvalidOperationException("Unable to verify thread memory priority");
                     } finally { if (thread != null) thread.Dispose(); }
                 }
+                return true;
             }
 
             public bool RestoreCpuAdjustment() {
@@ -729,16 +746,22 @@ function Get-QuickOptimizationProtection {
         @{ Seeds = $ActiveProcessIds; Reason = 'active-app' }
     )) {
         $roots = [Collections.Generic.HashSet[int]]::new()
+        $visited = [Collections.Generic.HashSet[int]]::new()
         foreach ($seed in $group.Seeds) {
             if (!$byId.ContainsKey($seed)) { continue }
             [void]$roots.Add($seed)
             $id = $seed
-            while ($groupDirectory.ContainsKey($id) -and !$protected.ContainsKey($id)) {
-                foreach ($sibling in $directories[$groupDirectory[$id]]) { [void]$roots.Add($sibling) }
+            while ($groupDirectory.ContainsKey($id) -and !$protected.ContainsKey($id) -and $visited.Add($id)) {
+                foreach ($sibling in $directories[$groupDirectory[$id]]) {
+                    if ($group.Reason -eq 'infrastructure' -or $byId[$sibling].ImagePath -eq $byId[$id].ImagePath) {
+                        [void]$roots.Add($sibling)
+                    }
+                }
                 if (!$verifiedParents.ContainsKey($id)) { break }
                 $parentId = $verifiedParents[$id]
                 if (!$groupDirectory.ContainsKey($parentId) -or $protected.ContainsKey($parentId) -or
-                    $byId[$parentId].Name -match $shell -or !$roots.Add($parentId)) { break }
+                    $byId[$parentId].Name -match $shell) { break }
+                [void]$roots.Add($parentId)
                 $id = $parentId
             }
         }
@@ -790,7 +813,8 @@ function Get-ActiveMemoryThreads {
             catch [System.InvalidOperationException] { }
             finally { $thread.Dispose() }
         }
-        $threads | Sort-Object -Property Cpu -Descending | Select-Object -First 8 -ExpandProperty Id
+        # Only confirmed eligible threads count towards the native limit of eight.
+        $threads | Sort-Object -Property Cpu -Descending | Select-Object -ExpandProperty Id
     } catch [System.ComponentModel.Win32Exception] { }
     catch [System.InvalidOperationException] { }
     finally { $process.Dispose() }

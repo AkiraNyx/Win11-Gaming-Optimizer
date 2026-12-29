@@ -7,7 +7,7 @@
 **为 Windows 11 游戏玩家读取系统状态、规划目标差异，并保留可恢复记录。**
 
 [![Build EXE](https://github.com/AkiraNyx/Win11-Gaming-Optimizer/actions/workflows/build-exe.yml/badge.svg)](https://github.com/AkiraNyx/Win11-Gaming-Optimizer/actions/workflows/build-exe.yml)
-[Dev 0.0.5](https://github.com/AkiraNyx/Win11-Gaming-Optimizer/releases/tag/v0.0.5) · Windows 11 x64 · [AGPL-3.0-only](./LICENSE)
+[Dev 0.1.0 · 更新日志](./CHANGELOG.md) · Windows 11 x64 · [AGPL-3.0-only](./LICENSE)
 
 [快速开始](#快速开始) · [功能与工作方式](#功能与工作方式) · [安全与恢复](#安全与恢复) · [开发与构建](#开发与构建)
 
@@ -85,7 +85,9 @@ flowchart TD
   K -->|否| M["保留进度，允许再次恢复"]
 ```
 
-未知、不可验证、硬件限制或依赖冲突会阻止执行。快速启动依赖休眠；检测到打印机或蓝牙设备时会拒绝禁用对应服务，关闭内存压缩要求至少 16 GB 内存。
+执行前会列出本次的目标值、联动项和高风险操作。后台只处理清单内的项目，写入前会核对原值及目标网卡身份。确认后才恢复连接的网卡不会让清单外的 DNS 目标自动生效。若清单内的状态变化，请刷新后重新确认。
+
+更新延迟、活动历史、Nagle 或 NTFS 与 ReFS 的 TRIM 设置出现已知的不一致时，默认跳过该项。需要统一设置时，先选好目标，再点「按目标修复」。显卡驱动命令会核对全部相关参数，部分应用的命令可以重新选择。未知状态、硬件限制或依赖冲突仍会阻止执行。快速启动依赖休眠。检测到打印机或蓝牙设备时会拒绝禁用对应服务，关闭内存压缩要求至少 16 GB 内存。
 
 <details>
 <summary>查看全部 14 类功能</summary>
@@ -122,21 +124,26 @@ flowchart TD
 - 导入文件最大 1 MB；v2 严格检查必填字段、枚举及额外字段。
 - v1 配置只有在实时状态可用时才可迁移，迁移后展示差异。
 - “当前”目标导出时按自定义配置保存。
+- 检测到旧版本保存的有效 v2 配置时，程序仍从当前系统状态开始。可用「导出原配置」取回旧文件，或确认后清除。
 
 </details>
 
 ## 安全与恢复
 
-实际优化前必须成功创建文件备份，并在执行命令前原子写入待处理变更记录（journal）。程序会尝试创建系统还原点；Windows 创建频率限制可能使该步骤跳过，文件备份和变更记录仍用于恢复。
+应用预设前必须成功创建文件备份，每项写入前都会保存待处理的变更记录。程序尊重当前系统保护设置。系统保护未开启或 Windows 限制创建频率时，还原点可能无法创建，日志会记录原因，文件备份和变更记录仍用于恢复。
 
 > [!WARNING]
-> 部分失败不会自动回滚整次优化。请查看日志和变更清单，再主动选择恢复。完整备份恢复可能覆盖备份后在相同注册表或服务范围内发生的其他修改。
+> 部分失败不会自动回滚整次优化。按记录恢复时，如果注册表值、服务启动方式、DNS 或电源设置已被另行修改，程序会保留冲突值并停止，待核对后可重试。完整备份恢复会按备份内容恢复注册表、服务和电源方案，可能覆盖后来做的修改。
+
+新记录与备份绑定创建时的 Windows 账户。旧记录缺少账户标识时，仅支持能确认全部属于本机的设置。涉及当前用户注册表的旧记录无法自动恢复。网卡电源管理恢复需要原网卡 GUID，只有名称的旧记录需要手动核对。
+
+新版记录缺失账户标识时会暂停自动回滚。分页文件恢复中断后，重试会保留已经正确恢复的项目。程序创建的电源方案如被改名、修改参数或缺少可验证的初始记录，恢复时会保留方案并报告冲突。
 
 | 恢复方式 | 行为 |
 | --- | --- |
 | 恢复最近一次优化 | 处理最近一份仍有未恢复项目的变更记录 |
 | 使用系统还原点 | 启动本工具记录的 Windows 系统还原流程 |
-| 撤销全部优化 | 按最新到最旧顺序恢复全部未恢复会话 |
+| 撤销全部优化 | 按最新到最旧顺序恢复当前账户可验证的未恢复会话 |
 
 恢复遇到首个失败时停止，成功项会被标记，剩余项可重试。“撤销全部优化”不会删除 EXE、日志、备份或数据目录，也不等同于恢复出厂设置。
 
@@ -170,13 +177,13 @@ flowchart TD
 
 项目未提供可复现的 FPS、帧时间或输入延迟基准；实际效果取决于硬件、驱动、系统版本和游戏，请在自己的环境中验证。
 
-首次打开实时总览后，本地服务用常驻采样进程更新 Windows 性能计数器，并定期获取 GPU 数据。「刷新」等待一份新快照，完成后恢复自动采样。采样失败时界面保留上次成功的数据和时间。实时总览也提供按需停止 WSL 和 Mem Reduct 的操作入口。
+首次打开实时总览后，本地服务用常驻采样进程更新 Windows 性能计数器，并定期获取 GPU 数据。「刷新」等待一份新快照，完成后恢复自动采样。采样失败时界面保留上次成功的数据和时间。旧采样进程未确认退出时，程序会暂停重建。总览也提供按需停止 WSL 和 Mem Reduct 的入口。停止 Mem Reduct 前会核对进程身份，优先请求正常退出。
 
 总览显示已修改页面、分页池和非分页池。非分页池按最近 10 个完整分钟的均值分析。若 9 次相邻比较中至少 8 次上升，首尾均值差和当前值相对首分钟均值的增量均达到 128 MiB 且达到 10%，显示持续增长提醒。这是排查线索，无法单独确认驱动泄漏。记录仅保留在本次服务内存中，缺失读数或采样中断超过 15 秒会重置趋势。
 
 定向修剪会保护两次采样中可见的应用及关联进程。仅对两次工作集均至少为 256 MiB 的后台目标进一步检查，采样期或操作前复核期间读写传输量达到 1 MiB、读数未知或活动增加到单核 5% 以上时跳过。回收期间检测到前台切换时停止本轮主动修剪。
 
-「一键优化」扫描全系统进程。CPU 压力符合条件时，可为高负载后台进程启用 EcoQoS。物理内存压力达到调度条件时，可降低少量后台线程的内存优先级，由 Windows 按需回收。调度限于当前用户及交互会话中身份可验证的后台进程。系统与安全组件、服务、其他用户会话、可见窗口和音频应用及相关进程会受保护。调度最多持续 45 秒。优化预设通过「执行优化」应用。
+「一键优化」扫描全系统进程。CPU 压力符合条件时，可为高负载后台进程启用 EcoQoS。内存达到调度条件时，每个符合条件的进程最多调整 8 个现有线程，将内存优先级从 Normal 降至 Below Normal。调度限于当前用户及交互会话中身份可验证的后台进程。系统与安全组件、服务、其他用户会话、可见窗口和音频应用及相关进程会受保护。每次写入优先级前会复核前台进程，调度最多持续 45 秒。优化预设通过「执行优化」应用。
 
 - **物理内存**：点击一键优化后间隔约 1.2 秒采样两次。样本有效且容量一致时，最新物理内存使用率严格超过 50% 即尝试筛选后台目标。恰好 50% 时跳过内存调度。
 - **提交额度**：使用率达到 90% 或剩余额度不超过 1 GiB 时提示偏紧。达到提交上限，或使用率至少为 95% 且剩余额度不超过 512 MiB 时提示耗尽风险。这些条件用于诊断。详情和运行日志显示采样值、判定原因和符合条件的进程。
@@ -187,7 +194,7 @@ flowchart TD
 
 ## 开发与构建
 
-以下代码块均从**仓库根目录**在 PowerShell 中运行。开发环境使用 Node.js 22、npm 和 Windows PowerShell 5.1。
+以下代码块均从**仓库根目录**在 PowerShell 中运行。构建需要 npm 和 Windows PowerShell 5.1。Node.js 建议使用 22.22.2 及以上的 22.x 版本，或 24.15.0 及以上的 24.x 版本。
 
 安装依赖：
 
@@ -209,12 +216,10 @@ try { npx.cmd tsc --noEmit --incremental false } finally { Pop-Location }
 Node 测试覆盖配置依赖、预设、服务端和 Electron 启动。PowerShell 回归测试单独运行：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\BackupRegistry.Tests.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\GpuOptimization.Tests.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\PowerNetworkRegression.Tests.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\PerformanceStatus.Tests.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\QuickOptimization.Tests.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\RestoreRetry.Tests.ps1
+foreach ($test in Get-ChildItem -LiteralPath .\tests -Filter '*.Tests.ps1' -File) {
+    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test.FullName
+    if ($LASTEXITCODE -ne 0) { throw "$($test.Name) failed" }
+}
 ```
 
 这些测试覆盖部分回归路径，不等同于真实 Windows 硬件上的完整优化与恢复集成测试。

@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ConfigPath,
     [switch]$DryRun,
     [switch]$AutoConfirm,
+    [string]$ReviewedPlan,
     [string]$LogDir
 )
 
@@ -191,7 +192,7 @@ function New-OptimizationExecutionPlan {
                 }
             } else {
                 $targetValue = $itemConfig.target
-                if (-not $available -or $null -eq $currentValue) {
+                if (-not $available -or ($null -eq $currentValue -and !(Get-ObjectMemberValue $itemStatus "repairable"))) {
                     $action = "Blocked: current state is unknown"
                     $blocksExecution = $true
                 } elseif (
@@ -243,10 +244,43 @@ function New-OptimizationExecutionPlan {
                 BlocksExecution = $blocksExecution
                 Applicable = $applicable
                 StateConsistent = $stateConsistent
+                Repairable = [bool](Get-ObjectMemberValue $itemStatus "repairable")
+                AdapterGuids = @((Get-ObjectMemberValue $itemStatus "adapterGuids") | Where-Object { $_ })
             })
         }
     }
     return @($plan.ToArray())
+}
+
+function Select-ReviewedPlan {
+    param([object[]]$Plan, [string]$Review)
+
+    $byKey = @{}
+    foreach ($entry in ($Review | ConvertFrom-Json -ErrorAction Stop)) {
+        if (!$entry.key -or $byKey.ContainsKey($entry.key) -or $entry.repair -isnot [bool] -or
+            $null -eq $entry.PSObject.Properties["current"]) { throw "Invalid reviewed item" }
+        $byKey[$entry.key] = $entry
+    }
+    $selected = @(foreach ($item in $Plan) {
+        $key = "$($item.Category).$($item.Item)"
+        $entry = $byKey[$key]
+        if (!$entry) { continue }
+        if ($item.Category -eq 'networkOptimization' -and $item.Item -in 'disableNagle','optimizeDns','disableNicPowerSave') {
+            if (!$item.AdapterGuids.Count -or $entry.adapterGuids -isnot [array] -or ($item.AdapterGuids -join ',') -ne (@($entry.adapterGuids | Sort-Object) -join ',')) {
+                throw "Network adapters changed for $key. Refresh and review the plan again."
+            }
+        }
+        $sameValue = ($null -eq $entry.current -and $null -eq $item.CurrentValue) -or (Test-PlanValuesEqual $entry.current $item.CurrentValue)
+        if (!$sameValue -or !$item.Applicable -or $item.Kind -eq 'diagnostic' -or
+            $entry.repair -ne (!$item.StateConsistent) -or ($entry.repair -and !$item.Repairable)) {
+            throw "System state changed for $key. Refresh and review the plan again."
+        }
+        if ($key -eq "bootOptimization.fastStartup" -and $item.ShouldApply -and $item.TargetValue -and
+            !$byKey.ContainsKey("storageOptimization.disableHibernation")) { throw "Review hibernation before enabling fast startup" }
+        $item
+    })
+    if (!$selected.Count -or $selected.Count -ne $byKey.Count) { throw "Invalid reviewed items" }
+    return $selected
 }
 
 function Update-ExecutionPlanDependencies {
@@ -282,8 +316,12 @@ function Update-ExecutionPlanDependencies {
 
 Write-LogSection "Execution Plan"
 try {
-    $systemStatus = Get-SystemStatus
+    $baseline = @{}
+    $systemStatus = Get-SystemStatus -Baseline $baseline
     $executionPlan = @(New-OptimizationExecutionPlan -Config $config -SystemStatus $systemStatus -CategoryDefinitions $categories -HardwareInfo $hardwareInfo)
+    if ($PSBoundParameters.ContainsKey('ReviewedPlan')) {
+        $executionPlan = @(Select-ReviewedPlan $executionPlan $ReviewedPlan)
+    }
     Update-ExecutionPlanDependencies -Plan $executionPlan
 } catch {
     Write-LogEntry "System status detection failed: $($_.Exception.Message)" -Level "ERROR"
@@ -351,7 +389,7 @@ if (Test-Path -LiteralPath $changesFile) {
     $changesFile = Join-Path $changesDirectory "changes_$timestamp`_$([guid]::NewGuid().ToString('N').Substring(0, 8)).json"
 }
 try {
-    Initialize-OptimizationChangeTracker -JournalPath $changesFile | Out-Null
+    Initialize-OptimizationChangeTracker -JournalPath $changesFile -Baseline $baseline | Out-Null
 } catch {
     Write-LogEntry "Could not initialize the durable change journal: $($_.Exception.Message)" -Level "ERROR"
     exit 1
@@ -399,6 +437,7 @@ $moduleMap = @{
 
 $failures = [System.Collections.ArrayList]::new()
 $plannedCategories = @($plannedItems | ForEach-Object { $_.Category } | Select-Object -Unique)
+$switchPending = [bool]($plannedItems | Where-Object { $_.Item -eq 'ultimatePerformancePlan' })
 Set-OptimizationChangeSession -Status Applying
 foreach ($category in $categories) {
     $categoryProperty = $config.categories.PSObject.Properties | Where-Object { $_.Name -eq $category.Key }
@@ -416,8 +455,18 @@ foreach ($category in $categories) {
     try {
         $global:LASTEXITCODE = 0
         $plannedItemNames = @($plannedItems | Where-Object { $_.Category -eq $category.Key } | ForEach-Object { $_.Item })
-        $null = & $functionName -Config $config -Items $plannedItemNames
+        if ($switchPending -and $category.Key -eq 'cpuOptimization' -and $plannedItemNames -contains 'disableCoreParking') {
+            Write-LogEntry "Skipping core parking because the requested power plan was not applied" -Level "WARN"
+            $plannedItemNames = @($plannedItemNames | Where-Object { $_ -ne 'disableCoreParking' })
+            if (!$plannedItemNames.Count) { continue }
+        }
+        $extra = @{}
+        if ($category.Key -eq 'networkOptimization') {
+            $extra.ExpectedAdapterGuids = @($plannedItems | Where-Object { $_.Category -eq 'networkOptimization' } | ForEach-Object { $_.AdapterGuids } | Sort-Object -Unique)
+        }
+        $null = & $functionName -Config $config -Items $plannedItemNames @extra
         if ($LASTEXITCODE -ne 0) { throw "A native command returned exit code $LASTEXITCODE" }
+        if ($category.Key -eq 'powerManagement') { $switchPending = $false }
     } catch {
         $message = "Module failed ($($category.Key)): $($_.Exception.Message)"
         $failures.Add($message) | Out-Null
@@ -449,6 +498,9 @@ if ($verificationItems.Count -gt 0) {
             $stateConsistentValue = Get-ObjectMemberValue $itemStatus "stateConsistent"
             $stateConsistent = if ($null -eq $stateConsistentValue) { $true } else { [bool]$stateConsistentValue }
             $actualValue = Get-ObjectMemberValue $itemStatus "currentValue"
+            if ($item.AdapterGuids.Count -and ($item.AdapterGuids -join ',') -ne (@($itemStatus.adapterGuids) -join ',')) {
+                throw "Network adapters changed while verifying $($item.Item)"
+            }
             if (-not $available -or -not $stateConsistent -or $null -eq $actualValue -or -not (Test-PlanValuesEqual $actualValue $item.TargetValue)) {
                 $message = "Target verification failed ($($item.Category).$($item.Item)): expected $(Format-PlanValue $item.TargetValue), actual $(Format-PlanValue $actualValue)"
                 $failures.Add($message) | Out-Null

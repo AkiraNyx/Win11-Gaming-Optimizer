@@ -19,6 +19,7 @@ export async function saveSnapshot(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(snapshot),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) return false;
     const data = await response.json();

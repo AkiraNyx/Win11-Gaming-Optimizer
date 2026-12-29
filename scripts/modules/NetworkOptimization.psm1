@@ -43,51 +43,31 @@ function Reset-TrackedDnsServers {
     return $true
 }
 
-function Disable-TrackedAdapterPowerManagement {
-    param([Parameter(Mandatory = $true)]$Adapter)
+function Set-TrackedAdapterPowerManagement {
+    param(
+        [Parameter(Mandatory = $true)]$Adapter,
+        [Parameter(Mandatory = $true)][ValidateSet("Enabled", "Disabled")][string]$Target
+    )
 
-    $power = Get-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-    $propertyNames = @("ArpOffload", "D0PacketCoalescing", "DeviceSleepOnDisconnect", "NSOffload", "RsnRekeyOffload", "SelectiveSuspend", "WakeOnMagicPacket", "WakeOnPattern")
+    $power = Get-VerifiedAdapterPower $Adapter
     $original = [ordered]@{}
-    $hasEnabledSetting = $false
-    foreach ($propertyName in $propertyNames) {
-        $property = $power.PSObject.Properties[$propertyName]
-        if ($null -ne $property) {
-            $value = [string]$property.Value
-            $original[$propertyName] = $value
-            if ($value -eq "Enabled") { $hasEnabledSetting = $true }
-        }
+    $parameters = @{ InputObject = $power; ErrorAction = "Stop" }
+    foreach ($name in @("ArpOffload", "D0PacketCoalescing", "DeviceSleepOnDisconnect", "NSOffload", "RsnRekeyOffload", "SelectiveSuspend", "WakeOnMagicPacket", "WakeOnPattern")) {
+        $value = [string]$power.$name
+        if (@("Enabled", "Disabled") -notcontains $value -or $value -eq $Target) { continue }
+        $original[$name] = $value
+        $parameters[$name] = $Target
     }
-    if (-not $hasEnabledSetting) { return $false }
+    if (-not $original.Count) { return $false }
 
-    $changeId = Register-OptimizationChange -Kind "NicPowerManagement" -Target ([string]$Adapter.Name) -OriginalValue ([PSCustomObject]$original) -NewValue "Disabled" -Description "Disable adapter power-saving features"
+    $metadata = @{ InterfaceGuid = ([guid]$Adapter.InterfaceGuid).ToString() }
+    $changeId = Register-OptimizationChange -Kind "NicPowerManagement" -Target $Adapter.Name -OriginalValue ([PSCustomObject]$original) -NewValue $Target -Metadata $metadata -Description "Set adapter power management"
     Complete-TrackedOperation -ChangeId $changeId -Action {
-        Disable-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-        Wait-NetAdapterPowerManagementReady -Name $Adapter.Name | Out-Null
-    }
-    return $true
-}
-
-function Enable-TrackedAdapterPowerManagement {
-    param([Parameter(Mandatory = $true)]$Adapter)
-
-    $power = Get-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-    $propertyNames = @("ArpOffload", "D0PacketCoalescing", "DeviceSleepOnDisconnect", "NSOffload", "RsnRekeyOffload", "SelectiveSuspend", "WakeOnMagicPacket", "WakeOnPattern")
-    $original = [ordered]@{}
-    $hasDisabledSetting = $false
-    foreach ($propertyName in $propertyNames) {
-        $property = $power.PSObject.Properties[$propertyName]
-        if ($null -ne $property) {
-            $value = [string]$property.Value
-            $original[$propertyName] = $value
-            if ($value -eq "Disabled") { $hasDisabledSetting = $true }
+        Set-NetAdapterPowerManagement @parameters
+        $updated = Wait-NetAdapterPowerManagementReady -Name $Adapter.Name -InterfaceGuid $Adapter.InterfaceGuid
+        foreach ($name in $original.Keys) {
+            if ([string]$updated.$name -ne $Target) { throw "Adapter power setting verification failed: $name" }
         }
-    }
-    if (-not $hasDisabledSetting) { return $false }
-    $changeId = Register-OptimizationChange -Kind "NicPowerManagement" -Target ([string]$Adapter.Name) -OriginalValue ([PSCustomObject]$original) -NewValue "Enabled" -Description "Enable adapter power-saving features"
-    Complete-TrackedOperation -ChangeId $changeId -Action {
-        Enable-NetAdapterPowerManagement -Name $Adapter.Name -ErrorAction Stop
-        Wait-NetAdapterPowerManagementReady -Name $Adapter.Name | Out-Null
     }
     return $true
 }
@@ -95,7 +75,8 @@ function Enable-TrackedAdapterPowerManagement {
 function Invoke-NetworkOptimization {
     param(
         [PSCustomObject]$Config,
-        [string[]]$Items
+        [string[]]$Items,
+        [string[]]$ExpectedAdapterGuids
     )
 
     Write-LogSection "Network Optimization"
@@ -103,7 +84,11 @@ function Invoke-NetworkOptimization {
     if ((Test-OptimizationItemPlanned -Items $Items -ItemName "disableNagle") -or
         (Test-OptimizationItemPlanned -Items $Items -ItemName "optimizeDns") -or
         (Test-OptimizationItemPlanned -Items $Items -ItemName "disableNicPowerSave")) {
-        $adapters = Get-PhysicalConnectedAdapters
+        $adapters = @(Get-PhysicalConnectedAdapters)
+        $actual = @($adapters | ForEach-Object { ([guid]$_.InterfaceGuid).ToString() } | Sort-Object)
+        if (!$ExpectedAdapterGuids.Count -or ($actual -join ',') -ne ($ExpectedAdapterGuids -join ',')) {
+            throw "Network adapters changed before write. Refresh and review the plan again."
+        }
     }
 
     if (Test-OptimizationItemPlanned -Items $Items -ItemName "disableNagle") {
@@ -157,12 +142,10 @@ function Invoke-NetworkOptimization {
 
     if (Test-OptimizationItemPlanned -Items $Items -ItemName "disableNicPowerSave") {
         $nicPowerTarget = Get-ConfigItemTarget $Config "networkOptimization" "disableNicPowerSave"
-        if ($nicPowerTarget -eq "disabled") {
+        if ($nicPowerTarget -in @("enabled", "disabled")) {
             foreach ($adapter in $adapters) {
-                Disable-TrackedAdapterPowerManagement -Adapter $adapter | Out-Null
+                Set-TrackedAdapterPowerManagement -Adapter $adapter -Target $nicPowerTarget | Out-Null
             }
-        } elseif ($nicPowerTarget -eq "enabled") {
-            foreach ($adapter in $adapters) { Enable-TrackedAdapterPowerManagement -Adapter $adapter | Out-Null }
         }
     }
 }

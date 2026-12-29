@@ -1,32 +1,15 @@
 #Requires -Version 5.1
 
 Import-Module (Join-Path $PSScriptRoot "NativeCommand.psm1")
+Import-Module (Join-Path $PSScriptRoot "ChangeTracking.psm1")
 Import-Module (Join-Path $PSScriptRoot "Registry.psm1")
 Import-Module (Join-Path $PSScriptRoot "RestorePoint.psm1")
-
-function Write-BackupJson {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)]$Value,
-        [int]$Depth = 8
-    )
-
-    $fullPath = [IO.Path]::GetFullPath($Path)
-    $tempPath = "$fullPath.$PID.$([guid]::NewGuid().ToString('N')).tmp"
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    try {
-        [IO.File]::WriteAllText($tempPath, ($Value | ConvertTo-Json -Depth $Depth), $encoding)
-        Move-Item -LiteralPath $tempPath -Destination $fullPath -Force -ErrorAction Stop
-    } finally {
-        if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
-    }
-}
 
 function Save-BackupManifest {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Manifest)
     try {
         $Manifest.UpdatedAt = [DateTime]::UtcNow.ToString("o")
-        Write-BackupJson -Path $Path -Value $Manifest
+        Write-AtomicJsonFile -Path $Path -Value $Manifest
     } catch {
         throw "Backup manifest write failed for $Path`: $($_.Exception.Message)"
     }
@@ -117,6 +100,37 @@ function Get-RegistryValueInventory {
     })
 }
 
+function Get-BackupRegistryValue {
+    param([string]$Path, [string]$Name)
+
+    $value = Get-RegistryValueState -Path $Path -Name $Name
+    return [PSCustomObject]@{
+        OriginalExists = $value.ValueExists
+        OriginalValue = $value.Value
+        Metadata = [PSCustomObject]@{
+            Path = $Path; Name = $Name; OriginalType = $value.Type; OriginalKeyExists = $value.KeyExists
+        }
+    }
+}
+
+function Get-UnexportedRegistrySnapshots {
+    param([object[]]$Exports)
+
+    $targets = Get-OptimizerRegistryTargets
+    foreach ($path in $targets.Keys) {
+        $covered = $false
+        foreach ($entry in $Exports) {
+            if (($path + '\').StartsWith($entry.RegistryPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                $covered = $true
+                break
+            }
+        }
+        if (!$covered) {
+            foreach ($name in $targets[$path]) { Get-BackupRegistryValue $path $name }
+        }
+    }
+}
+
 function Get-GpuRegistryValueSnapshotsForPlan {
     [CmdletBinding()]
     param(
@@ -144,27 +158,15 @@ function Get-GpuRegistryValueSnapshotsForPlan {
 
         $valueNames = @()
         if ($gpuItems -contains "nvidiaOptimize" -and $description -match "NVIDIA|GeForce") {
-            $valueNames += @("PerfLevelSrc", "PowerMizerEnable", "PowerMizerLevel", "PowerMizerLevelAC", "EnableUlps")
+            $valueNames += (Get-OptimizerGpuPolicy NVIDIA).Keys
         }
         if ($gpuItems -contains "amdOptimize" -and $description -match "AMD|Radeon") {
-            $valueNames += @("GpuWorkload", "EnableUlps")
+            $valueNames += (Get-OptimizerGpuPolicy AMD).Keys
         }
         if ($valueNames.Count -eq 0) { continue }
 
-        $key = Get-Item -LiteralPath $adapterPath -ErrorAction Stop
-        $existingValueNames = @($key.GetValueNames())
         foreach ($valueName in @($valueNames | Select-Object -Unique)) {
-            $valueExists = $existingValueNames -contains $valueName
-            $snapshots.Add([PSCustomObject]@{
-                OriginalExists = $valueExists
-                OriginalValue = if ($valueExists) { $key.GetValue($valueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } else { $null }
-                Metadata = [PSCustomObject]@{
-                    Path = $adapterPath
-                    Name = $valueName
-                    OriginalType = if ($valueExists) { $key.GetValueKind($valueName).ToString() } else { $null }
-                    OriginalKeyExists = $true
-                }
-            }) | Out-Null
+            $snapshots.Add((Get-BackupRegistryValue $adapterPath $valueName)) | Out-Null
         }
     }
     return @($snapshots.ToArray())
@@ -340,7 +342,8 @@ function New-OptimizationBackup {
     $errors = [System.Collections.ArrayList]::new()
     $warnings = [System.Collections.ArrayList]::new()
     $manifest = [PSCustomObject][ordered]@{
-        SchemaVersion = 2
+        SchemaVersion = 3
+        UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         Tool = "Win11Optimizer"
         Kind = "PreApplyBackup"
         BackupId = $backupId
@@ -413,10 +416,15 @@ function New-OptimizationBackup {
     }
     $manifest.RegistryExports = @($registryExports.ToArray())
     try {
+        $manifest.RegistryValueSnapshots = @(Get-UnexportedRegistrySnapshots $manifest.RegistryExports)
+    } catch {
+        $errors.Add("Registry value snapshot failed for uncovered settings: $($_.Exception.Message)") | Out-Null
+    }
+    try {
         if ($PSBoundParameters.ContainsKey("PlannedItems")) {
-            $manifest.RegistryValueSnapshots = @(Get-GpuRegistryValueSnapshotsForPlan -PlannedItems $PlannedItems)
+            $manifest.RegistryValueSnapshots += @(Get-GpuRegistryValueSnapshotsForPlan -PlannedItems $PlannedItems)
         } else {
-            $manifest.RegistryValueSnapshots = @(Get-GpuRegistryValueSnapshotsForPlan -FullBackup)
+            $manifest.RegistryValueSnapshots += @(Get-GpuRegistryValueSnapshotsForPlan -FullBackup)
         }
     } catch {
         $errors.Add("Registry value snapshot failed for display adapters: $($_.Exception.Message)") | Out-Null
@@ -437,7 +445,7 @@ function New-OptimizationBackup {
                 DelayedAutoStart = $startupSnapshot.DelayedAutoStart
             }
         }
-        Write-BackupJson -Path (Join-Path $backupDirectory $serviceFile) -Value @($services) -Depth 4
+        Write-AtomicJsonFile -Path (Join-Path $backupDirectory $serviceFile) -Value @($services) -Depth 4
         $manifest.ServicesSnapshot = $serviceFile
     } catch {
         $errors.Add("Service snapshot failed: $($_.Exception.Message)") | Out-Null
@@ -471,7 +479,7 @@ function New-OptimizationBackup {
     foreach ($diagnostic in $diagnostics) {
         try {
             $value = & $diagnostic.Script
-            Write-BackupJson -Path (Join-Path $backupDirectory $diagnostic.File) -Value $value -Depth 6
+            Write-AtomicJsonFile -Path (Join-Path $backupDirectory $diagnostic.File) -Value $value -Depth 6
             $diagnosticSnapshots.Add($diagnostic.File) | Out-Null
         } catch {
             $warnings.Add("Optional snapshot $($diagnostic.File) failed: $($_.Exception.Message)") | Out-Null
@@ -505,7 +513,7 @@ function New-OptimizationBackup {
 
 function Read-OptimizationBackupManifest {
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][string]$BackupPath)
+    param([Parameter(Mandatory = $true)][string]$BackupPath, [switch]$SkipOtherUsers)
 
     $backupDirectory = if (Test-Path -LiteralPath $BackupPath -PathType Container) {
         [IO.Path]::GetFullPath($BackupPath)
@@ -522,6 +530,10 @@ function Read-OptimizationBackupManifest {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
     if ($manifest.Tool -ne "Win11Optimizer" -or [int]$manifest.SchemaVersion -lt 2 -or $manifest.Kind -ne "PreApplyBackup") {
         throw "Unsupported or untrusted backup manifest: $manifestPath"
+    }
+    if (-not (Test-OptimizationManifestOwner $manifest)) {
+        if ($SkipOtherUsers) { return $null }
+        throw "Cannot verify backup ownership for the current Windows user: $manifestPath"
     }
     if ((Split-Path -Leaf $backupDirectory) -ne $manifest.BackupId) {
         throw "Backup directory does not match the manifest backup ID"
@@ -542,6 +554,71 @@ function Get-BackupRestoreFile {
         throw "Missing or empty backup artifact: $RelativePath"
     }
     return $file
+}
+
+function Get-BackupPowerIndexes {
+    param([string]$Scheme)
+
+    $result = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/qh", $Scheme)
+    if ((Get-GuidFromText $result.Output) -ne $Scheme) { throw "Unexpected power scheme in query result" }
+    $settings = @{}
+    $subgroup = $null
+    $key = $null
+    # /qh localizes labels. Only the four-space index rows belong to AC/DC, not the six-space range rows.
+    foreach ($line in $result.Output) {
+        if ($line -match '^(  |    )\S.*?\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b') {
+            if ($key -and $settings[$key].Count -ne 2) { throw "Incomplete power setting: $key" }
+            if ($Matches[1].Length -eq 2) {
+                $subgroup = $Matches[2]
+                $key = $null
+            } else {
+                $key = "$subgroup|$($Matches[2])"
+                if (-not $subgroup -or $settings.ContainsKey($key)) { throw "Invalid power setting: $key" }
+                $settings[$key] = @()
+            }
+        } elseif ($line -match '^    \S.*?0x([0-9a-f]{8})\s*$') {
+            if (-not $key) { throw "Unidentified power setting" }
+            $settings[$key] += [Convert]::ToUInt32($Matches[1], 16)
+        }
+    }
+    if (-not $settings.Count -or ($key -and $settings[$key].Count -ne 2)) { throw "Incomplete power scheme: $Scheme" }
+    return $settings
+}
+
+function Restore-BackupPowerScheme {
+    param([string]$SavedGuid, [string]$PowerFile)
+
+    $list = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/list")
+    $exists = ($list.Output -join " ") -match "\b$([regex]::Escape($SavedGuid))\b"
+    # Never delete an existing plan. Read the exported settings through a temporary import.
+    $importGuid = if ($exists) { [guid]::NewGuid().ToString() } else { $SavedGuid }
+    Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/import", $PowerFile, $importGuid) | Out-Null
+    try {
+        $saved = Get-BackupPowerIndexes $importGuid
+        if ($exists) {
+            $current = Get-BackupPowerIndexes $SavedGuid
+            foreach ($key in $saved.Keys) {
+                if (-not $current.ContainsKey($key)) { throw "Power setting unavailable: $key" }
+            }
+            foreach ($key in $saved.Keys) {
+                $subgroup, $setting = $key.Split('|')
+                foreach ($index in 0, 1) {
+                    if ($current[$key][$index] -eq $saved[$key][$index]) { continue }
+                    $command = @("/setacvalueindex", "/setdcvalueindex")[$index]
+                    Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @($command, $SavedGuid, $subgroup, $setting, [string]$saved[$key][$index]) | Out-Null
+                }
+            }
+        }
+        Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setactive", $SavedGuid) | Out-Null
+        $active = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/getactivescheme")
+        if ((Get-GuidFromText $active.Output) -ne $SavedGuid) { throw "The saved power scheme was not activated" }
+        $updated = Get-BackupPowerIndexes $SavedGuid
+        foreach ($key in $saved.Keys) {
+            if (($updated[$key] -join ',') -ne ($saved[$key] -join ',')) { throw "Power setting not restored: $key" }
+        }
+    } finally {
+        if ($exists) { Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/delete", $importGuid) | Out-Null }
+    }
 }
 
 function Restore-OptimizationBackup {
@@ -614,7 +691,7 @@ function Restore-OptimizationBackup {
     }
     foreach ($snapshot in $registrySnapshots) {
         try {
-            Restore-RegistryChangeRecord -Change $snapshot
+            Restore-RegistryChangeRecord -Change $snapshot -BackupSnapshot
             $restored++
         } catch {
             $errors.Add("Registry value snapshot restore failed for $($snapshot.Metadata.Path)\$($snapshot.Metadata.Name): $($_.Exception.Message)") | Out-Null
@@ -632,14 +709,7 @@ function Restore-OptimizationBackup {
 
     if ($savedGuid) {
         try {
-            $schemeList = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/list")
-            $schemeText = (@($schemeList.Output) | ForEach-Object { $_.ToString() }) -join "`n"
-            if ($schemeText -notmatch "(?i)\b$([regex]::Escape($savedGuid))\b") {
-                Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/import", $powerFile, $savedGuid) | Out-Null
-            }
-            Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/setactive", $savedGuid) | Out-Null
-            $activeResult = Invoke-CheckedNativeCommand -FilePath "powercfg.exe" -ArgumentList @("/getactivescheme")
-            if ((Get-GuidFromText -InputObject $activeResult.Output) -ne $savedGuid) { throw "The saved power scheme was not activated" }
+            Restore-BackupPowerScheme $savedGuid $powerFile
             $restored++
         } catch {
             $errors.Add("Power scheme restore failed: $($_.Exception.Message)") | Out-Null

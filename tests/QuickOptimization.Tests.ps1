@@ -129,10 +129,10 @@ $windowsRoot = [Environment]::GetFolderPath('Windows')
 $newer = @(
     (New-ProcessSample 10 'D:\Apps\UnknownApp\NotInAList.exe' 17),
     (New-ProcessSample 11 'D:\Apps\Visible\Player.exe'),
-    (New-ProcessSample 12 'D:\Apps\Visible\SeparateHelper.exe'),
+    (New-ProcessSample 12 'D:\Apps\Visible\SeparateHelper.exe' 11),
     (New-ProcessSample 13 'D:\Other\WindowOwnedChild.exe' 11),
     (New-ProcessSample 14 'D:\Apps\Sound\AudioProcess.exe'),
-    (New-ProcessSample 15 'D:\Apps\Sound\SoundHelper.exe'),
+    (New-ProcessSample 15 'D:\Apps\Sound\SoundHelper.exe' 14),
     (New-ProcessSample 16 'D:\Apps\OtherAccount\App.exe' -Protection 'other-user'),
     (New-ProcessSample 17 (Join-Path $windowsRoot 'explorer.exe')),
     (New-ProcessSample 18 'D:\Apps\Service\Daemon.exe' -Protection 'other-session' -SessionId 0),
@@ -169,6 +169,19 @@ Assert-That ($commitOnlyPlan.Entries.Count -eq 0) 'Commit pressure alone must no
 $activeHost = New-ProcessSample 51 (Join-Path $windowsRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
 $buildChild = New-ProcessSample 52 'D:\Tools\Compiler.exe' 51
 $activityGroup = Get-QuickOptimizationProtection @($activeHost, $buildChild) @(51) @()
+$sameFolder = Get-QuickOptimizationProtection @(
+    (New-ProcessSample 60 'D:\Tools\Active.exe'),
+    (New-ProcessSample 61 'D:\Tools\Other.exe'),
+    (New-ProcessSample 62 'D:\Tools\Active.exe')
+) @(60) @()
+Assert-That (!$sameFolder.ContainsKey(61) -and $sameFolder.ContainsKey(62)) 'Only verified app peers share active protection in a common tools directory'
+$ancestorGroup = Get-QuickOptimizationProtection @(
+    (New-ProcessSample 63 'D:\Apps\Launcher.exe'),
+    (New-ProcessSample 64 'D:\Apps\Host.exe' 63),
+    (New-ProcessSample 65 'D:\Apps\Host.exe' 64),
+    (New-ProcessSample 66 'D:\Tools\Worker.exe' 63)
+) @(65) @()
+Assert-That ($ancestorGroup.ContainsKey(63) -and $ancestorGroup.ContainsKey(66)) 'Identical executable paths must not cut off verified ancestor protection'
 Assert-That ($activityGroup[51] -eq 'system' -and $activityGroup[52] -eq 'active-app') 'An active protected host must still protect its own workload'
 
 $gateDirectory = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'win11opt-gate-' + [guid]::NewGuid().ToString('N'))
@@ -201,7 +214,7 @@ $selfRow = $snapshot | Where-Object Id -eq $self.Id
 Assert-That ($snapshot.Count -gt 10 -and $null -ne $selfRow -and !$selfRow.Protection -and $selfRow.CreatedAt -eq $self.StartTime.ToFileTimeUtc() -and $selfRow.WorkingSet -gt 0) 'Native process scan should find the test process with verifiable metadata and working set'
 Assert-That (@($snapshot | Where-Object Protection -eq 'other-session').Count -gt 0) 'Native scan should count and protect processes outside the active session'
 $activeMemoryThreads = @(Get-ActiveMemoryThreads $self.Id $self.StartTime.ToFileTimeUtc())
-Assert-That ($activeMemoryThreads.Count -gt 0 -and $activeMemoryThreads.Count -le 8) 'The isolated process sampler must select at most eight existing threads'
+Assert-That ($activeMemoryThreads.Count -gt 0) 'The isolated process sampler must return candidate threads'
 $target = [Win11Optimizer.QuickNative+Target]::Open($self.Id, $self.StartTime.ToFileTimeUtc(), $sid)
 $threadId = $self.Threads[0].Id
 $isClient = (Get-CimInstance Win32_OperatingSystem -Property ProductType).ProductType -eq 1
@@ -225,6 +238,13 @@ try {
     Assert-That ($null -eq [Win11Optimizer.QuickNative+Target]::Open($self.Id, ($self.StartTime.ToFileTimeUtc() - 1), $sid)) 'A stale process identity must be rejected'
     $originalMemory = $target.ReadThreadMemoryPriority($threadId)
     $originalCpuManaged = $target.IsCpuSystemManaged()
+    if ($originalMemory -eq 5) {
+        $focusGuard = $target.Apply($false, [int[]]@($threadId), $null, $null, -1)
+        Assert-That (!$focusGuard -and $target.ReadThreadMemoryPriority($threadId) -eq 5) 'Stale foreground identity must block the memory setter'
+    }
+    if ($originalCpuManaged) {
+        Assert-That (!$target.Apply($true, [int[]]@(), $null, $null, -1) -and $target.IsCpuSystemManaged()) 'Stale foreground identity must block EcoQoS'
+    }
     if ($originalCpuManaged -or $originalMemory -eq 5) {
         $cancelledBeforeWrite = $false
         try {
@@ -285,6 +305,13 @@ try {
     Assert-That ($target.RestoreMemoryAdjustment() -and $target.ReadThreadMemoryPriority($threadId) -eq $originalMemory -and
         $target.IsCpuSystemManaged() -eq $expectedCpuManaged) 'Restoring memory must leave the CPU adjustment in place'
     Assert-That ($target.Restore()) 'Full cleanup must still succeed after separate restoration'
+    $normal = @($activeMemoryThreads | Where-Object { $target.ReadThreadMemoryPriority($_) -eq 5 })
+    if ($normal.Count -ge 9) {
+        $appliedIds = [Collections.Generic.List[int]]::new()
+        $target.Apply($false, [int[]](@(0) * 64 + $normal), $null, [Action[int,long]]{ param($tid, $created) $appliedIds.Add($tid) })
+        Assert-That ($appliedIds.Count -eq 8 -and $target.MemoryApplied) 'Ineligible candidates must not consume the eight successful writes'
+        Assert-That ($target.Restore()) 'All adjusted threads must be restored'
+    }
     Write-Output "Native scheduling verified (client=$isClient, CPU adjusted=$($target.CpuApplied), memory adjusted=$($target.MemoryApplied))"
 } finally {
     foreach ($child in $children) {

@@ -18,6 +18,12 @@ function server() {
     if (pathname.startsWith('/api/')) {
       const data = pathname === '/api/runtime' ? { state: 'ready', mutationsEnabled: false, packageVersion }
         : pathname === '/api/hardware' ? { hasSSD: false, hasHDD: false, ramGB: 0, cpuCores: 0 }
+        : pathname === '/api/performance' ? {
+          timestamp: '2026-12-03T10:15:30.000Z', cpu: { usagePercent: 32, logicalProcessors: 8 },
+          memory: { availableMB: 8192, totalMB: 16384, usedMB: 8192, usagePercent: 50 },
+          commit: { usedMB: 10240, limitMB: 20480, usagePercent: 50 }, gpu: null, topProcesses: [],
+          paging: { pagefileUsagePercent: null, pagesPerSecond: null, modifiedMB: null, pagedPoolMB: null, nonpagedPoolMB: null },
+        }
         : pathname === '/api/restore/availability' ? { available: false } : {};
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); return;
     }
@@ -52,6 +58,8 @@ try {
   for (const instance of [first, second]) await new Promise(resolve => instance.listen(0, '127.0.0.1', resolve));
   await app.evaluate(async (_electron, url) => globalThis.loadPreview(url), `http://127.0.0.1:${first.address().port}/`);
   await page.waitForFunction(() => document.querySelector('.optimizer-theme')?.dataset.theme === 'night');
+  await page.getByRole('heading', { name: '系统资源总览', exact: true }).waitFor();
+  await page.locator('.optimizer-sample-time time').waitFor();
   await page.getByRole('button', { name: '切换日间主题' }).click();
   await page.waitForFunction(() => document.querySelector('.optimizer-theme')?.dataset.theme === 'day');
   await page.waitForFunction(() => window.win11Optimizer.getTheme() === 'day');
@@ -68,6 +76,9 @@ try {
   await restarted.screenshot({ path: path.join(artifacts, 'startup-day.png') });
   assert.deepEqual(errors, []); assert.deepEqual(resources, []);
   console.log(JSON.stringify({ passed: ['native Arinox startup fonts/theme/geometry', 'startup failure/focus', 'actual preload IPC preference write', 'theme survives different localhost port', 'theme survives Electron restart'], startup, errors, resources }, null, 2));
+} catch (error) {
+  await app?.windows()[0]?.screenshot({ path: path.join(artifacts, 'failure.png'), timeout: 3000 }).catch(() => {});
+  throw error;
 } finally {
   await app?.close();
   await Promise.all(servers.map(instance => new Promise(resolve => instance.close(resolve))));

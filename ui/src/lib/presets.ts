@@ -39,7 +39,7 @@ export function isStatusTargetBlocked(
 }
 
 export type ConfigConversionResult =
-  | { success: true; config: PresetConfig; warnings?: string[] }
+  | { success: true; config: PresetConfig; pendingCurrent?: string[] }
   | { success: false; errors: string[] };
 
 export type ItemChangeState = "changed" | "unchanged" | "unknown";
@@ -149,10 +149,6 @@ export function isCommandItemConfig(value: OptimizationItemConfig | undefined): 
   return !!value && hasOwn(value, "execute");
 }
 
-function optionIncludes(item: OptimizationItem, value: TargetValue): boolean {
-  return isOptimizationTargetAllowed(item, value);
-}
-
 function getItemConfig(
   config: PresetConfig,
   categoryId: string,
@@ -191,7 +187,7 @@ export function setItemTarget(
     !metadata
     || (metadata.control !== "switch" && metadata.control !== "select")
     || !isTargetItemConfig(existing)
-    || !optionIncludes(metadata, target)
+    || !isOptimizationTargetAllowed(metadata, target)
   ) {
     return config;
   }
@@ -253,13 +249,16 @@ export function getItemChangeState(
     if (!value.execute) return "unchanged";
     const status = systemStatus?.[categoryId]?.[itemId];
     if (status?.applicable === false) return "unchanged";
-    if (!status?.available || status.stateConsistent === false) return "unknown";
+    if (!status?.available || (status.stateConsistent === false && !status.repairable)) return "unknown";
     return "changed";
   }
   if (!isTargetItemConfig(value)) return "unknown";
 
   const status = systemStatus?.[categoryId]?.[itemId];
   if (status?.applicable === false) return "unchanged";
+  if (status?.available && status.repairable && status.stateConsistent === false) {
+    return status.repairSelected ? "changed" : "unchanged";
+  }
   if (!status?.available || status.stateConsistent === false || status.currentValue === null) return "unknown";
   if (!isOptimizationTargetAllowed(metadata, status.currentValue)) return "unknown";
   return compareCurrentToTarget(status.currentValue, value.target) ? "unchanged" : "changed";
@@ -292,7 +291,7 @@ function statusTarget(
     errors.push(`${path} requires an available live system status`);
     return undefined;
   }
-  if (!optionIncludes(item, status.currentValue)) {
+  if (!isOptimizationTargetAllowed(item, status.currentValue)) {
     errors.push(`${path} has an unsupported current value: ${JSON.stringify(status.currentValue)}`);
     return undefined;
   }
@@ -303,7 +302,7 @@ function buildCurrentItems(
   systemStatus: SystemStatus,
   fallbackConfig: PresetConfig | undefined,
   errors: string[],
-  warnings: string[],
+  pendingCurrent: string[],
 ): PresetConfig["categories"] {
   const configCategories: PresetConfig["categories"] = {};
   for (const category of categories) {
@@ -321,7 +320,7 @@ function buildCurrentItems(
           && status.applicable !== false
           && status.stateConsistent !== false
           && status.currentValue !== null
-          && optionIncludes(item, status.currentValue)
+          && isOptimizationTargetAllowed(item, status.currentValue)
         ) {
           items[item.id] = { target: status.currentValue };
           continue;
@@ -330,12 +329,12 @@ function buildCurrentItems(
         const fallbackTarget = fallbackConfig
           ? getItemTarget(fallbackConfig, category.id, item.id)
           : undefined;
-        if (fallbackTarget === undefined || !optionIncludes(item, fallbackTarget)) {
+        if (fallbackTarget === undefined || !isOptimizationTargetAllowed(item, fallbackTarget)) {
           errors.push(`${path} requires an available live status or a valid existing target`);
           continue;
         }
         items[item.id] = { target: fallbackTarget };
-        warnings.push(`${path} current status is unavailable; the existing target was retained`);
+        pendingCurrent.push(`${category.id}.${item.id}`);
       }
     }
     configCategories[category.id] = { items };
@@ -348,17 +347,17 @@ export function createCurrentConfig(
   fallbackConfig?: PresetConfig,
 ): ConfigConversionResult {
   const errors: string[] = [];
-  const warnings: string[] = [];
+  const pendingCurrent: string[] = [];
   const config: PresetConfig = {
     version: "2.0",
     preset: "custom",
-    categories: buildCurrentItems(systemStatus, fallbackConfig, errors, warnings),
+    categories: buildCurrentItems(systemStatus, fallbackConfig, errors, pendingCurrent),
   };
   if (errors.length > 0) return { success: false, errors };
 
   const validation = validateConfig(config);
   return validation.valid && validation.config
-    ? { success: true, config: validation.config, warnings }
+    ? { success: true, config: validation.config, pendingCurrent }
     : { success: false, errors: validation.errors };
 }
 
@@ -412,7 +411,7 @@ export function migrateLegacyV1Config(
         : statusTarget(systemStatus, category.id, item, errors);
       if (target === undefined) {
         if (selected) errors.push(`categories.${category.id}.items.${item.id} has no v1 migration target`);
-      } else if (!optionIncludes(item, target)) {
+      } else if (!isOptimizationTargetAllowed(item, target)) {
         errors.push(`categories.${category.id}.items.${item.id} migration target is not supported`);
       } else {
         items[item.id] = { target };
@@ -438,7 +437,16 @@ export function convertConfig(
   systemStatus?: SystemStatus,
 ): ConfigConversionResult {
   const current = validateConfig(input);
-  if (current.valid && current.config) return { success: true, config: current.config };
+  if (current.valid && current.config) {
+    const config = current.config;
+    if (config.preset !== "custom") {
+      const canonical = canonicalPresets[config.preset];
+      const modified = categories.some(category => category.items.some(item =>
+        JSON.stringify(getItemConfig(config, category.id, item.id)) !== JSON.stringify(getItemConfig(canonical, category.id, item.id))));
+      if (modified) return { success: true, config: { ...config, preset: "custom" } };
+    }
+    return { success: true, config };
+  }
 
   const legacy = validateLegacyV1Config(input);
   if (legacy.valid) return migrateLegacyV1Config(input, systemStatus);
@@ -500,6 +508,40 @@ export function countChanges(
   }
   if (hasFastStartupHibernationConflict(config)) blocked++;
   return { total, changed, warnings, highRisk, unavailable, enabled, disabled, blocked };
+}
+
+export function reviewedChanges(config: PresetConfig, systemStatus: SystemStatus) {
+  const changed = (category: string, item: string) => getItemChangeState(config, systemStatus, category, item) === "changed";
+  const dependencies = new Set<string>();
+  if (changed("powerManagement", "ultimatePerformancePlan")) {
+    for (const key of ["minProcessorState100", "disableUsbSuspend", "disablePcieLpm", "disableDiskAutoOff", "aggressiveBoost"]) {
+      dependencies.add(`powerManagement.${key}`);
+    }
+    dependencies.add("cpuOptimization.disableCoreParking");
+  }
+  if (changed("storageOptimization", "disableHibernation")) dependencies.add("bootOptimization.fastStartup");
+  if (changed("bootOptimization", "fastStartup") && getItemTarget(config, "bootOptimization", "fastStartup") === true) {
+    dependencies.add("storageOptimization.disableHibernation");
+  }
+
+  return categories.flatMap(category => category.items.flatMap(item => {
+    const key = `${category.id}.${item.id}`;
+    const status = systemStatus[category.id]?.[item.id];
+    if (!status?.available || status.applicable === false) return [];
+    const selected = changed(category.id, item.id);
+    const dependency = dependencies.has(key) && !selected;
+    if (!dependency && !selected) return [];
+    const target = item.control === "command" ? true : getItemTarget(config, category.id, item.id);
+    if (target === undefined) return [];
+    const warning = getTransitionWarning(item, item.control === "command" ? null : status.currentValue, target);
+    return [{
+      key, name: item.name, current: status.currentValue, adapterGuids: status.adapterGuids, dependency,
+      repair: !!status.repairSelected || (item.control === "command" && status.stateConsistent === false && !!status.repairable),
+      from: item.control === "command" ? undefined : status.repairSelected ? "不一致" : getTargetLabel(item, status.currentValue),
+      label: item.control === "command" ? "执行一次" : getTargetLabel(item, target),
+      risk: warning?.severity === "high" ? warning.message : undefined,
+    }];
+  })).sort((a, b) => Number(!!b.risk) - Number(!!a.risk));
 }
 
 export function countCategoryChanges(

@@ -103,10 +103,7 @@ function Export-ServiceChanges {
     $manifest.Operations = @()
     $manifest.OperationCount = 0
     $manifest.ChangeCount = @($manifest.ServiceChanges).Count
-    $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutputPath))
-    if (-not (Test-Path -LiteralPath $directory)) { New-Item -Path $directory -ItemType Directory -Force -ErrorAction Stop | Out-Null }
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText([IO.Path]::GetFullPath($OutputPath), ($manifest | ConvertTo-Json -Depth 8), $encoding)
+    Write-AtomicJsonFile -Path $OutputPath -Value $manifest -Depth 8
     return [IO.Path]::GetFullPath($OutputPath)
 }
 
@@ -119,6 +116,19 @@ function Restore-ServiceChangeRecord {
     $startupType = [string]$Change.OriginalValue
     if (@("Automatic","AutomaticDelayedStart","Manual","Disabled") -notcontains $startupType) {
         throw "Unsupported startup type: $startupType"
+    }
+    if ($null -ne $Change.PSObject.Properties["NewValue"]) {
+        # Set-ServiceStartup only changes startup mode. Runtime state belongs to the user or SCM.
+        $current = Get-ServiceStartupMode -Service (Get-Service -Name $serviceName -ErrorAction Stop)
+        if ($current -eq $startupType) { return }
+        if ($current -ne [string]$Change.NewValue) {
+            throw "Restore conflict: startup mode of $serviceName no longer matches the applied state"
+        }
+        Set-ServiceStartupMode -ServiceName $serviceName -StartupType $startupType
+        if ((Get-ServiceStartupMode -Service (Get-Service -Name $serviceName -ErrorAction Stop)) -ne $startupType) {
+            throw "Service startup type verification failed: $serviceName"
+        }
+        return
     }
     $originalState = [string]$Change.Metadata.OriginalState
     $legacyTransientState = @("StartPending", "StopPending", "PausePending", "ContinuePending", "Paused") -contains $originalState
@@ -147,7 +157,7 @@ function Restore-ServiceChangeRecord {
         } else {
             $service = Get-Service -Name $serviceName -ErrorAction Stop
             if ($service.Status -ne "Stopped") {
-                Stop-Service -Name $serviceName -Force -ErrorAction Stop
+                Stop-Service -Name $serviceName -ErrorAction Stop
             }
         }
     }

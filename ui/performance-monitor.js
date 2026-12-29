@@ -43,11 +43,26 @@ function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000,
   let failure = null;
   let closed = false;
   let stopping = null;
+  let failedStop = null;
   let closePromise = null;
   const poolTrend = createPoolTrend();
 
   function stop(child) {
-    stopping = stopWorker(child).catch(() => {}).finally(() => { stopping = null; });
+    let exited = false;
+    child.once("close", () => {
+      exited = true;
+      if (failedStop !== child) return;
+      failedStop = null;
+      startTimer();
+    });
+    stopping = (async () => {
+      let cause;
+      try { await stopWorker(child); } catch (error) { cause = error; }
+      if (exited || child.exitCode != null || child.signalCode != null) return;
+      failedStop = child;
+      failure = new Error("Previous performance monitor did not stop", { cause });
+      stopTimer();
+    })().finally(() => { stopping = null; });
     return stopping;
   }
 
@@ -112,6 +127,7 @@ function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000,
 
   function sample(fresh) {
     if (closed) return Promise.reject(new Error("Performance monitor is closed"));
+    if (failedStop) return Promise.reject(failure);
     if (active) return active.promise;
     if (stopping) return stopping.then(() => sample(fresh));
     let child;
@@ -137,7 +153,7 @@ function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000,
   }
 
   function startTimer() {
-    if (closed || manual || timer) return;
+    if (closed || failedStop || manual || timer) return;
     timer = setInterval(() => {
       if (!stopping) void sample(false).catch(() => {});
     }, intervalMs);
@@ -177,11 +193,11 @@ function createPerformanceMonitor(spawnWorker, stopWorker, { intervalMs = 1_000,
       worker = null;
       finish(new Error("Performance monitor is closed"));
       if (!child || child.exitCode !== null) {
-        closePromise = stopping || Promise.resolve();
+        closePromise = Promise.resolve(stopping).then(() => failedStop ? stopWorker(failedStop) : undefined);
         return closePromise;
       }
-      closePromise = new Promise((resolve) => {
-        const deadline = setTimeout(() => void stop(child).then(resolve), 2_000);
+      closePromise = new Promise((resolve, reject) => {
+        const deadline = setTimeout(() => void stop(child).then(() => failedStop ? reject(failure) : resolve()), 2_000);
         child.once("close", () => {
           clearTimeout(deadline);
           resolve();
